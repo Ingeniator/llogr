@@ -1,5 +1,9 @@
 # Makefile
 
+.PHONY: lint
+lint:  ## Run auto-formatting and linting
+	python3 -m uv run ruff check --fix .
+
 .PHONY: all clean build
 
 all: build
@@ -13,3 +17,18 @@ build:
 
 clean:
     @rm -f *.o
+
+
+.PHONY: run
+run:  ## Run application
+	python3 -m uv run entrypoint.py
+
+## ---------- Testing ----------
+
+.PHONY: test
+test:  ## Run tests
+	pytest
+
+.PHONY: test-coverage
+test-coverage:  ## Run tests with coverage report
+	pytest --cov=.

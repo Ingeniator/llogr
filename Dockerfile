@@ -8,6 +8,7 @@ RUN pip3 install --index-url https://nexus.sberdevices.ru/repository/Pypi/simple
 
 COPY entrypoint.py .
 
-EXPOSE 8080
+EXPOSE 5000
 
 CMD ["python3", "entrypoint.py"]
+ENTRYPOINT ["./start.sh"]
