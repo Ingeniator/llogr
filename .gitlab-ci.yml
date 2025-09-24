@@ -39,7 +39,23 @@ build_image:
     - .buildah
     - .tokens
   rules:
-    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+    - if: >
+        $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+        || ($CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main")
+
+deploy_to_dev_k8s:
+  stage: deploy
+  variables:
+    DEPLOY_TO: "cloud_lt/lt-tagme"
+    COMPONENT: "$CI_PROJECT_NAME"
+    VERSION: "main"
+  trigger:
+    project: tagme/cd-pipeline
+    strategy: depend
+  rules:
+    - if: >
+        $CI_PIPELINE_SOURCE == "push" 
+        && $CI_COMMIT_BRANCH == "main"
 
 deploy_k8s:
   stage: deploy
