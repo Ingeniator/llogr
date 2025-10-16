@@ -7,8 +7,8 @@ COPY requirements.txt .
 RUN pip3 install --index-url https://nexus.sberdevices.ru/repository/Pypi/simple/ --no-cache-dir -r requirements.txt
 
 COPY entrypoint.py .
+COPY start.sh .
 
 EXPOSE 5000
 
-CMD ["python3", "entrypoint.py"]
 ENTRYPOINT ["./start.sh"]
