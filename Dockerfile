@@ -11,4 +11,4 @@ COPY start.sh .
 
 EXPOSE 5000
 
-ENTRYPOINT ["./start.sh"]
+ENTRYPOINT ["sh ./start.sh"]
