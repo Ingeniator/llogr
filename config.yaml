@@ -1,9 +1,9 @@
 s3:
-  bucket: "llogr-raw-events"
-  region: "us-east-1"
-  endpoint: "http://localhost:9000"
-  access_key_id: "minioadmin"
-  secret_access_key: "minioadmin"
+  bucket: "${AWS_S3_BUCKET}"
+  region: "${AWS_REGION}"
+  endpoint: "${AWS_API_ENDPOINT}"
+  access_key_id: "${AWS_ACCESS_KEY_ID}"
+  secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
 clickbeat:
   api_url: "https://api.clickbeat.example.com/v1/events"
-  api_key: "YOUR_API_KEY"
+  api_key: "${CLICKBEAT_API_KEY}"
