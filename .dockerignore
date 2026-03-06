@@ -6,4 +6,4 @@ Dockerfile
 *.yaml
 .git*
 Jenkinsfile*
-*.md
+doc/*.md
