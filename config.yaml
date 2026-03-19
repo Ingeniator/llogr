@@ -4,6 +4,21 @@ s3:
   endpoint: "${AWS_API_ENDPOINT}"
   access_key_id: "${AWS_ACCESS_KEY_ID}"
   secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
-clickbeat:
-  api_url: "https://api.clickbeat.example.com/v1/events"
-  api_key: "${CLICKBEAT_API_KEY}"
+clickstream:
+  api_url: "${CLICKSTREAM_URL}"
+  api_key: "${CLICKSTREAM_API_KEY}"
+server:
+  root_path: "/ai/logs"
+features:
+  store_backends:
+    - s3
+    - clickhouse
+    - clickstream
+  search_enabled: true
+  search_backend: "clickhouse"
+clickhouse:
+  url: "${CLICKHOUSE_URL}"
+  database: "${CLICKHOUSE_DATABASE_NAME}"
+  table: "${CLICKHOUSEE_TABLE_NAME}"
+  user: "${CLICKHOUSE_USER}"
+  password: "${CLICKHOUSE_PASS}"
