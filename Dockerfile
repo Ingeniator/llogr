@@ -15,6 +15,10 @@ COPY --from=builder /app/.venv /app/.venv
 #COPY config.yaml .
 COPY entrypoint.py .
 COPY start.sh .
+USER root
+RUN chown -R 1001:1001 ./start.sh && chmod 777 ./start.sh
+USER 1001
+
 ENV PATH="/app/.venv/bin:$PATH"
 
 EXPOSE 5000
