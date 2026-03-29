@@ -4,6 +4,7 @@ s3:
   endpoint: "${AWS_API_ENDPOINT}"
   access_key_id: "${AWS_ACCESS_KEY_ID}"
   secret_access_key: "${AWS_SECRET_ACCESS_KEY}"
+  key_prefix: "ailogs"
 clickstream:
   api_url: "${CLICKSTREAM_URL}"
   api_key: "${CLICKSTREAM_API_KEY}"

@@ -71,6 +71,7 @@ class S3Config:
     secret_access_key: str
     public_endpoint: str | None = None
     key_prefix: str = ""
+    addressing_style: str = "virtual"
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,7 @@ class FeaturesConfig:
 class ServerConfig:
     root_path: str = ""
     host: str = "0.0.0.0"
-    port: int = 8000
+    port: int = 5000
     workers: int = 1
     timeout_keep_alive: int = 65
     debug: bool = False
