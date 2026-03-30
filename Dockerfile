@@ -8,6 +8,10 @@ RUN pip3 install uv --index-url https://nexus.sberdevices.ru/repository/Pypi/sim
 COPY src/ src/
 RUN python3 -m uv sync --no-dev --no-editable
 
+ENV HTTP_PROXY=http://proxy.sberdevices.ru:3128
+ENV HTTPS_PROXY=http://proxy.sberdevices.ru:3128
+ENV NO_PROXY=localhost,127.0.0.1,::1,.sberdevices.ru,gitlab.sberdevices.ru,registry.sberdevices.ru,nexus.sberdevices.ru,obs.ru-moscow-1.hc.sbercloud.ru
+
 # Pre-install DuckDB extensions into the image
 ENV PATH="/app/.venv/bin:$PATH"
 RUN python3 -c "import duckdb; c = duckdb.connect(':memory:', config={'extension_directory': '/app/duckdb_extensions'}); c.execute('INSTALL httpfs'); c.close()"
