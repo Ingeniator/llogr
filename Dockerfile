@@ -5,6 +5,9 @@ COPY pyproject.toml README.md ./
 RUN pip3 install uv --index-url https://nexus.sberdevices.ru/repository/Pypi/simple/ && \
     python3 -m uv sync --no-dev --no-install-project
 
+# Pre-install DuckDB extensions into the image
+RUN python -c "import duckdb; c = duckdb.connect(':memory:', config={'extension_directory': '/app/duckdb_extensions'}); c.execute('INSTALL httpfs'); c.close()"
+
 COPY src/ src/
 RUN python3 -m uv sync --no-dev --no-editable
 
@@ -12,6 +15,7 @@ FROM registry.sberdevices.ru/registry/tools/python:3.11.4
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
+COPY --from=builder /app/duckdb_extensions /app/duckdb_extensions
 #COPY config.yaml .
 COPY entrypoint.py .
 COPY start.sh .
