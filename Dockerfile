@@ -6,7 +6,7 @@ RUN pip3 install uv --index-url https://nexus.sberdevices.ru/repository/Pypi/sim
     python3 -m uv sync --no-dev --no-install-project
 
 # Pre-install DuckDB extensions into the image
-RUN python -c "import duckdb; c = duckdb.connect(':memory:', config={'extension_directory': '/app/duckdb_extensions'}); c.execute('INSTALL httpfs'); c.close()"
+RUN python3 -c "import duckdb; c = duckdb.connect(':memory:', config={'extension_directory': '/app/duckdb_extensions'}); c.execute('INSTALL httpfs'); c.close()"
 
 COPY src/ src/
 RUN python3 -m uv sync --no-dev --no-editable
