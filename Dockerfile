@@ -14,7 +14,31 @@ ENV NO_PROXY=localhost,127.0.0.1,::1,.sberdevices.ru,gitlab.sberdevices.ru,regis
 
 # Pre-install DuckDB extensions into the image
 ENV PATH="/app/.venv/bin:$PATH"
-RUN python3 -c "import duckdb; c = duckdb.connect(':memory:', config={'extension_directory': '/app/duckdb_extensions'}); c.execute('INSTALL httpfs'); c.close()"
+RUN python -c "
+import duckdb, platform, os, urllib.request
+
+c = duckdb.connect(':memory:')
+ver = c.execute('SELECT version()').fetchone()[0]
+c.close()
+
+arch = platform.machine()
+arch_map = {'x86_64': 'linux_amd64', 'aarch64': 'linux_arm64', 'arm64': 'linux_arm64'}
+plat = arch_map.get(arch, 'linux_amd64')
+
+url = f'https://extensions.duckdb.org/v{ver}/{plat}/httpfs.duckdb_extension.gz'
+ext_dir = f'/app/duckdb_extensions/v{ver}/{plat}'
+os.makedirs(ext_dir, exist_ok=True)
+
+print(f'Downloading {url}')
+urllib.request.urlretrieve(url, f'{ext_dir}/httpfs.duckdb_extension.gz')
+
+import gzip, shutil
+with gzip.open(f'{ext_dir}/httpfs.duckdb_extension.gz', 'rb') as f_in:
+with open(f'{ext_dir}/httpfs.duckdb_extension', 'wb') as f_out:
+shutil.copyfileobj(f_in, f_out)
+os.remove(f'{ext_dir}/httpfs.duckdb_extension.gz')
+print('Done')
+"
 
 FROM registry.sberdevices.ru/registry/tools/python:3.11.4
 
