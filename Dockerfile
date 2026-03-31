@@ -34,8 +34,8 @@ urllib.request.urlretrieve(url, f'{ext_dir}/httpfs.duckdb_extension.gz')
 
 import gzip, shutil
 with gzip.open(f'{ext_dir}/httpfs.duckdb_extension.gz', 'rb') as f_in:
-with open(f'{ext_dir}/httpfs.duckdb_extension', 'wb') as f_out:
-shutil.copyfileobj(f_in, f_out)
+  with open(f'{ext_dir}/httpfs.duckdb_extension', 'wb') as f_out:
+    shutil.copyfileobj(f_in, f_out)
 os.remove(f'{ext_dir}/httpfs.duckdb_extension.gz')
 print('Done')
 EOF
