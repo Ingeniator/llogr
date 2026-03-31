@@ -13,7 +13,6 @@ FROM registry.sberdevices.ru/registry/tools/python:3.11.4
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-COPY --from=builder /app/duckdb_extensions /app/duckdb_extensions
 #COPY config.yaml .
 COPY entrypoint.py .
 COPY start.sh .
