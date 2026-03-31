@@ -14,7 +14,7 @@ ENV NO_PROXY=localhost,127.0.0.1,::1,.sberdevices.ru,gitlab.sberdevices.ru,regis
 
 # Pre-install DuckDB extensions into the image
 ENV PATH="/app/.venv/bin:$PATH"
-RUN python -c "
+RUN python -c << 'EOF'
 import duckdb, platform, os, urllib.request
 
 c = duckdb.connect(':memory:')
@@ -38,7 +38,7 @@ with open(f'{ext_dir}/httpfs.duckdb_extension', 'wb') as f_out:
 shutil.copyfileobj(f_in, f_out)
 os.remove(f'{ext_dir}/httpfs.duckdb_extension.gz')
 print('Done')
-"
+EOF
 
 FROM registry.sberdevices.ru/registry/tools/python:3.11.4
 
