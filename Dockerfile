@@ -14,7 +14,7 @@ ENV NO_PROXY=localhost,127.0.0.1,::1,.sberdevices.ru,gitlab.sberdevices.ru,regis
 
 # Pre-install DuckDB extensions into the image
 ENV PATH="/app/.venv/bin:$PATH"
-RUN python -c <<'EOF'
+RUN python3 <<'EOF'
 import duckdb, platform, os, urllib.request
 
 c = duckdb.connect(':memory:')
