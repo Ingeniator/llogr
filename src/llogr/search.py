@@ -1,6 +1,7 @@
 """DuckDB-based full-text search over S3 JSONL log files."""
 
 from __future__ import annotations
+from pkgutil import extend_path
 
 import duckdb
 import structlog
@@ -43,7 +44,12 @@ def search_logs(
     #   → https://minio:9000/shared-bucket/key ✓
     urls = [f"s3://{s3_cfg.bucket}/{k}" for k in keys]
 
-    conn = duckdb.connect(":memory:", config={"temp_directory": settings.features.duckdb_temp_dir})
+    import duckdb_extension_httpfs
+    extention_path = str(duckdb_extension_httpfs.__path__[0]) + "/extensions"
+    conn = duckdb.connect(":memory:", config={
+        "extension_directory": extention_path,
+        "temp_directory": settings.features.duckdb_temp_dir
+        })
     try:
         conn.load_extension("httpfs")
         conn.execute(f"SET s3_endpoint = '{endpoint_host}';")
