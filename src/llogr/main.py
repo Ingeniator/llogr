@@ -82,12 +82,13 @@ async def ready():
     if "s3" in settings.features.store_backends:
         try:
             s3_cfg = settings.s3
+            from llogr.s3 import _s3_client_config
             session = aioboto3.Session(
                 aws_access_key_id=s3_cfg.access_key_id,
                 aws_secret_access_key=s3_cfg.secret_access_key,
                 region_name=s3_cfg.region,
             )
-            async with session.client("s3", endpoint_url=s3_cfg.endpoint) as client:
+            async with session.client("s3", endpoint_url=s3_cfg.endpoint, config=_s3_client_config(s3_cfg)) as client:
                 await asyncio.wait_for(
                     client.head_bucket(Bucket=s3_cfg.bucket),
                     timeout=3,
@@ -128,12 +129,13 @@ async def health() -> dict:
     if "s3" in settings.features.store_backends:
         try:
             s3_cfg = settings.s3
+            from llogr.s3 import _s3_client_config
             session = aioboto3.Session(
                 aws_access_key_id=s3_cfg.access_key_id,
                 aws_secret_access_key=s3_cfg.secret_access_key,
                 region_name=s3_cfg.region,
             )
-            async with session.client("s3", endpoint_url=s3_cfg.endpoint) as client:
+            async with session.client("s3", endpoint_url=s3_cfg.endpoint, config=_s3_client_config(s3_cfg)) as client:
                 await asyncio.wait_for(
                     client.head_bucket(Bucket=s3_cfg.bucket),
                     timeout=3,
@@ -178,4 +180,5 @@ def ui_config() -> dict:
     return {
         "search_enabled": settings.features.search_enabled,
         "search_backend": settings.features.search_backend if settings.features.search_enabled else None,
+        "hide_auth_inputs": settings.server.hide_auth_inputs,
     }

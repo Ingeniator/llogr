@@ -62,7 +62,7 @@ HTML = """\
 <body>
 <h1>llogr — log browser <span class="badge" id="modeBadge"></span></h1>
 
-<div class="card">
+<div class="card" id="authCard">
   <div class="row">
     <div><label>Public Key</label><input type="text" id="pk" placeholder="pk-..."></div>
     <div><label>Secret Key</label><input type="text" id="sk" placeholder="sk-..."></div>
@@ -128,6 +128,7 @@ const BASE = '{{BASE_PATH}}';
 let uiMode = 's3'; // 's3' or 'events'
 let searchBackend = null;
 let currentEvents = []; // for events mode — holds loaded data
+let currentSearchKeys = []; // S3 keys from the last fulltext search scope
 let timePreset = '24h';
 let customFrom = null, customTo = null;
 
@@ -182,6 +183,9 @@ async function init() {
     const resp = await fetch(BASE + '/api/public/ui-config');
     if (resp.ok) {
       const cfg = await resp.json();
+      if (cfg.hide_auth_inputs) {
+        document.getElementById('authCard').style.display = 'none';
+      }
       if (cfg.search_enabled && (cfg.search_backend === 'clickhouse' || cfg.search_backend === 'clickbeat')) {
         uiMode = 'events';
         searchBackend = cfg.search_backend;
@@ -240,6 +244,8 @@ async function searchEvents() {
   const params = searchParams();
   params.set('q', q);
   params.set('limit', '100');
+  const tt = document.getElementById('f_tracetype')?.value.trim();
+  if (tt) params.set('trace_type', tt);
   try {
     const resp = await fetch(BASE + '/api/public/logs/search?' + params, {
       headers: { 'Authorization': authHeader() }
@@ -247,6 +253,7 @@ async function searchEvents() {
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
     currentEvents = data.results;
+    currentSearchKeys = [];
     renderEventsTable(currentEvents);
     status.textContent = currentEvents.length + ' event(s) found [' + (data.backend || searchBackend) + ']';
   } catch (e) { status.textContent = 'Error: ' + e.message; }
@@ -304,8 +311,9 @@ function renderEventsTable(events) {
 
   const resultActions = document.getElementById('resultActions');
   resultActions.innerHTML =
-    '<button class="btn-secondary" onclick="exportEventsDataset()">Export as dataset</button>' +
-    '<button class="btn-secondary" onclick="downloadEventsJson()">Download JSON</button>';
+    '<button class="btn-primary" onclick="downloadEventsJson()">Download catalog</button>' +
+    '<button class="btn-secondary" onclick="downloadEventsJsonl()">Download JSONL</button>' +
+    '<button class="btn-secondary" onclick="exportEventsDataset()">Export as dataset</button>';
 
   events.forEach((ev, i) => {
     const b = ev.body || {};
@@ -341,8 +349,35 @@ function getSelectedEvents() {
 function downloadEventsJson() {
   const events = getSelectedEvents();
   if (!events.length) return;
-  downloadFile(JSON.stringify(events, null, 2), 'events.json', 'application/json');
+  downloadFile(JSON.stringify(events, null, 2), 'catalog.json', 'application/json');
   document.getElementById('urls').textContent = 'Downloaded ' + events.length + ' event(s).';
+}
+
+async function downloadEventsJsonl() {
+  const urlsDiv = document.getElementById('urls');
+  // If we have S3 keys (from DuckDB search), generate presigned URLs
+  if (currentSearchKeys.length) {
+    urlsDiv.textContent = 'Fetching URLs...';
+    try {
+      const resp = await fetch(BASE + '/api/public/logs/urls', {
+        method: 'POST',
+        headers: { 'Authorization': authHeader(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keys: currentSearchKeys })
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      const data = await resp.json();
+      const lines = data.files.map(f => JSON.stringify({ key: f.key, url: f.url }));
+      downloadFile(lines.join('\\n') + '\\n', 'index.jsonl', 'application/x-ndjson');
+      urlsDiv.textContent = 'Downloaded JSONL with ' + data.files.length + ' presigned URL(s).';
+    } catch (e) { urlsDiv.textContent = 'Error: ' + e.message; }
+    return;
+  }
+  // Fallback: plain events as JSONL
+  const events = getSelectedEvents();
+  if (!events.length) return;
+  const lines = events.map(e => JSON.stringify(e));
+  downloadFile(lines.join('\\n') + '\\n', 'events.jsonl', 'application/x-ndjson');
+  urlsDiv.textContent = 'Downloaded ' + events.length + ' event(s) as JSONL.';
 }
 
 function exportEventsDataset() {
@@ -392,7 +427,7 @@ function renderFilesTable(files) {
   const resultActions = document.getElementById('resultActions');
   resultActions.innerHTML =
     '<button class="btn-primary" onclick="getUrls()">Download catalog</button>' +
-    '<button class="btn-secondary" onclick="getIndex()">Download index</button>' +
+    '<button class="btn-secondary" onclick="getIndex()">Download JSONL</button>' +
     '<button class="btn-secondary" onclick="getDataset()">Export as dataset</button>';
 
   files.forEach(f => {
@@ -416,6 +451,10 @@ async function fullTextSearch() {
   status.textContent = 'Searching...';
   const params = searchParams();
   params.set('q', q);
+  const tt = document.getElementById('f_tracetype').value.trim();
+  const h = document.getElementById('f_hash').value.trim();
+  if (tt) params.set('trace_type', tt);
+  if (h) params.set('input_hash', h);
   try {
     const resp = await fetch(BASE + '/api/public/logs/search?' + params, {
       headers: { 'Authorization': authHeader() }
@@ -424,6 +463,7 @@ async function fullTextSearch() {
     const data = await resp.json();
     // Render as events table since DuckDB returns events
     currentEvents = data.results;
+    currentSearchKeys = data.keys || [];
     renderEventsTable(currentEvents);
     status.textContent = data.results.length + ' result(s) across ' + (data.files_scanned || '?') + ' file(s) [duckdb]';
   } catch (e) { status.textContent = 'Error: ' + e.message; }
