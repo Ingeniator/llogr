@@ -16,6 +16,7 @@ dependencies = [
     "duckdb>=1.5.1",
     "duckdb-extensions",
     "duckdb-extension-httpfs",
+    "jinja2"
 ]
 
 [build-system]
