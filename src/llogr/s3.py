@@ -11,6 +11,19 @@ import structlog
 from botocore.config import Config as BotoConfig
 
 from llogr.auth import AuthContext
+from llogr.clickhouse import (
+    _extract_cost,
+    _extract_duration_ms,
+    _extract_end_time,
+    _extract_finish_reason,
+    _extract_parent_span_id,
+    _extract_prompt_hash,
+    _extract_provider,
+    _extract_result_count,
+    _extract_retrieval_query,
+    _extract_start_time,
+    _extract_tokens,
+)
 from llogr.config import S3Config, Settings
 from llogr.metrics import S3_SAVE_ERRORS, S3_SAVE_SECONDS
 from llogr.models import IngestionEvent
@@ -131,6 +144,43 @@ def sanitize_trace_type(name: str) -> str:
     return name.replace("_", "-")
 
 
+def _enrich_event(event: IngestionEvent, project_id: str, input_hash: str) -> dict:
+    """Return event.model_dump() extended with all promoted top-level fields.
+
+    Mirrors the column set written to ClickHouse so DuckDB can query S3 files
+    using direct field access instead of JSON path extraction.
+    """
+    d = event.model_dump()
+    body = event.body  # already a dict; model_dump() also embeds it under "body"
+
+    ts = datetime.fromisoformat(event.timestamp).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+    inp_tok, out_tok, tot_tok = _extract_tokens(body)
+    inp_cost, out_cost, tot_cost = _extract_cost(body)
+
+    d["project_id"]      = project_id
+    d["input_hash"]      = input_hash
+    d["model"]           = body.get("model", "") or ""
+    d["name"]            = body.get("name", "") or ""
+    d["trace_id"]        = body.get("traceId", "") or ""
+    d["session_id"]      = body.get("sessionId", "") or ""
+    d["start_time"]      = _extract_start_time(body, ts)
+    d["end_time"]        = _extract_end_time(body, ts)
+    d["duration_ms"]     = _extract_duration_ms(body)
+    d["provider"]        = _extract_provider(body)
+    d["input_tokens"]    = inp_tok
+    d["output_tokens"]   = out_tok
+    d["total_tokens"]    = tot_tok
+    d["cost"]            = tot_cost
+    d["input_cost"]      = inp_cost
+    d["output_cost"]     = out_cost
+    d["finish_reason"]   = _extract_finish_reason(body)
+    d["retrieval_query"] = _extract_retrieval_query(body)
+    d["result_count"]    = _extract_result_count(body)
+    d["parent_span_id"]  = _extract_parent_span_id(body)
+    d["prompt_hash"]     = _extract_prompt_hash(body)
+    return d
+
+
 @dataclass
 class KeyMeta:
     session_id: str
@@ -166,12 +216,13 @@ def parse_key_meta(key: str) -> KeyMeta | None:
         return None
 
 
-def _list_prefix(auth: AuthContext, s3_cfg) -> str:
+def _list_prefix(auth: AuthContext, s3_cfg, cross_org: bool = False, superadmin_access: bool = False) -> str:
     """Build S3 prefix for listing.
 
-    SUPER_ADMIN sees all logs, others are scoped to their group.
+    cross_org (whitelisted-agent query) or SUPER_ADMIN with superadmin_access sees all logs;
+    others are scoped to their group.
     """
-    if auth.is_super_admin:
+    if cross_org or (auth.is_super_admin and superadmin_access):
         prefix = ""
     elif "/" in auth.public_key:
         group = auth.public_key.split("/", 1)[0]
@@ -210,7 +261,8 @@ async def save_batch_to_s3(
         key = f"{s3_cfg.key_prefix.strip('/')}/{key}"
 
     body = "\n".join(
-        json.dumps(event.model_dump(), default=str) for event in batch
+        json.dumps(_enrich_event(event, auth.public_key, input_hash), default=str)
+        for event in batch
     )
 
     session = aioboto3.Session(
@@ -244,10 +296,12 @@ async def list_batch_keys(
     trace_id: str | None = None,
     input_hash: str | None = None,
     trace_type: str | None = None,
+    cross_org: bool = False,
+    superadmin_access: bool = False,
 ) -> list[dict]:
     """List batch keys (metadata only, no presigned URLs)."""
     s3_cfg = settings.s3
-    prefix = _list_prefix(auth, s3_cfg)
+    prefix = _list_prefix(auth, s3_cfg, cross_org=cross_org, superadmin_access=superadmin_access)
 
     session = aioboto3.Session(
         aws_access_key_id=s3_cfg.access_key_id,
@@ -290,10 +344,11 @@ async def generate_presigned_urls(
     keys: list[str],
     auth: AuthContext,
     settings: Settings,
+    superadmin_access: bool = False,
 ) -> list[dict]:
     """Generate presigned URLs for given keys, validating ownership."""
     s3_cfg = settings.s3
-    prefix = _list_prefix(auth, s3_cfg)
+    prefix = _list_prefix(auth, s3_cfg, superadmin_access=superadmin_access)
     results: list[dict] = []
 
     session = aioboto3.Session(
@@ -325,9 +380,10 @@ async def list_batch_urls(
     trace_id: str | None = None,
     input_hash: str | None = None,
     trace_type: str | None = None,
+    superadmin_access: bool = False,
 ) -> list[dict]:
     s3_cfg = settings.s3
-    prefix = _list_prefix(auth, s3_cfg)
+    prefix = _list_prefix(auth, s3_cfg, superadmin_access=superadmin_access)
 
     session = aioboto3.Session(
         aws_access_key_id=s3_cfg.access_key_id,

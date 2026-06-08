@@ -11,11 +11,15 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response as StarletteResponse
 
 from llogr.config import get_settings
+from llogr.routes.billing import router as billing_router
+from llogr.routes.export import router as export_router
 from llogr.routes.ingestion import router as ingestion_router
 from llogr.routes.logs import router as logs_router
 from llogr.routes.media import router as media_router
 from llogr.routes.otel import router as otel_router
+from llogr.routes.scores import router as scores_router
 from llogr.routes.search import router as search_router
+from llogr.routes.sessions import router as sessions_router
 from llogr.routes.ui import router as ui_router
 
 settings = get_settings()
@@ -70,11 +74,15 @@ async def _startup():
     else:
         rss_mb = usage.ru_maxrss / (1024 * 1024)
     logger.info("worker_ready", rss_mb=round(rss_mb, 1), workers=settings.server.workers)
+app.include_router(billing_router)
 app.include_router(ingestion_router)
+app.include_router(scores_router)
+app.include_router(export_router)
 app.include_router(media_router)
 app.include_router(otel_router)
 app.include_router(logs_router)
 app.include_router(search_router)
+app.include_router(sessions_router)
 app.include_router(ui_router)
 
 
@@ -222,4 +230,6 @@ def ui_config() -> dict:
         "search_enabled": settings.features.search_enabled,
         "search_backend": settings.features.search_backend if settings.features.search_enabled else None,
         "hide_auth_inputs": settings.server.hide_auth_inputs,
+        "s3_enabled": "s3" in settings.features.store_backends,
+        "langfuse_ui_url": settings.features.langfuse_ui_url or None,
     }

@@ -94,6 +94,15 @@ class ClickHouseConfig:
 
 
 @dataclass(frozen=True)
+class ForwardTargetConfig:
+    url: str
+    pass_auth: bool = True  # forward original Authorization header unchanged
+    timeout: int = 10
+    public_key: str = ""    # target-specific credentials (e.g. Langfuse pk-*)
+    secret_key: str = ""    # takes precedence over pass_auth when set
+
+
+@dataclass(frozen=True)
 class FeaturesConfig:
     # Store backends — where to send events on ingestion
     # Any combination of: "s3", "clickhouse", "clickstream"
@@ -102,6 +111,15 @@ class FeaturesConfig:
     search_enabled: bool = False
     search_backend: str = "duckdb"  # "duckdb" or "clickhouse"
     duckdb_temp_dir: str = "/tmp/duckdb"
+    # Fan-out: forward batches to additional targets after storing
+    forward: tuple[ForwardTargetConfig, ...] = ()
+    # Optional URL shown as a "Langfuse" tab in the log browser (gateway-relative, e.g. "/langfuse/")
+    langfuse_ui_url: str = ""
+    # Agent names whose traces a super-admin can query across all users
+    agent_whitelist: tuple[str, ...] = ()
+    # When true, SUPER_ADMIN role can read logs across all tenants.
+    # Enable via env: LLOGR_SUPERADMIN_ACCESS=true  or  features.superadmin_access: true in config.yaml
+    superadmin_access: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,9 +129,10 @@ class ServerConfig:
     port: int = 5000
     workers: int = 1
     timeout_keep_alive: int = 65
+    timeout_worker_healthcheck: int = 30
     debug: bool = False
     silence_probes: bool = True
-    hide_auth_inputs: bool = True
+    hide_auth_inputs: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,8 +157,23 @@ def load_config(path: str | Path) -> Settings:
         clickstream=ClickstreamConfig(**raw.get("clickstream", {})),
         server=ServerConfig(**raw.get("server", {})),
         features=FeaturesConfig(**{
-            **raw.get("features", {}),
+            **{k: v for k, v in raw.get("features", {}).items() if k not in ("store_backends", "forward", "superadmin_access")},
             "store_backends": tuple(raw.get("features", {}).get("store_backends", ("s3",))),
+            "agent_whitelist": tuple(raw.get("features", {}).get("agent_whitelist", ())),
+            "superadmin_access": (
+                os.getenv("LLOGR_SUPERADMIN_ACCESS", "").lower() in ("1", "true", "yes")
+                or bool(raw.get("features", {}).get("superadmin_access", False))
+            ),
+            "forward": tuple(
+                ForwardTargetConfig(
+                    url=t["url"],
+                    pass_auth=t.get("pass_auth", True),
+                    timeout=t.get("timeout", 10),
+                    public_key=t.get("public_key", ""),
+                    secret_key=t.get("secret_key", ""),
+                )
+                for t in raw.get("features", {}).get("forward", [])
+            ),
         }),
         clickhouse=ClickHouseConfig(**raw.get("clickhouse", {})),
     )

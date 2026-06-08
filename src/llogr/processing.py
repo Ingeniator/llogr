@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import structlog
 
 from llogr.auth import AuthContext
@@ -13,14 +14,28 @@ logger = structlog.get_logger(__name__)
 async def ingest(
     batch: list[IngestionEvent],
     auth: AuthContext,
-    session_id: str = "none",
+    session_id: str = "",
     request_id: str = "",
+    agent_name: str = "",
 ) -> list[str]:
     """Store events to all configured backends. Returns list of failed backend names."""
     settings = get_settings()
     backends = settings.features.store_backends
     stored_to = []
     failed = []
+
+    # Stamp fallback session_id onto events that don't carry one
+    if session_id:
+        for event in batch:
+            if not event.body.get("sessionId"):
+                event.body["sessionId"] = session_id
+
+    # Stamp agent_name onto events that have no name (or OTEL's "unknown" fallback)
+    if agent_name:
+        for event in batch:
+            name = event.body.get("name")
+            if not name or name == "unknown":
+                event.body["name"] = agent_name
 
     # Pre-compute shared metadata once
     from llogr.s3 import extract_input_hash
@@ -53,6 +68,10 @@ async def ingest(
         except Exception:
             logger.exception("store_clickstream_failed")
             failed.append("clickstream")
+
+    for target in settings.features.forward:
+        from llogr.forward import forward_batch
+        asyncio.create_task(forward_batch(batch, auth, target))
 
     EVENTS_INGESTED.labels(project_id=auth.public_key).inc(len(batch))
     logger.info("ingest_complete", events=len(batch), targets=stored_to, failed=failed)
