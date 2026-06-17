@@ -405,9 +405,10 @@ async def search_logs_ch(
     if trace_type:
         conditions.append("name = {trace_type:String}")
         params["trace_type"] = trace_type
-    if input_hash:
-        conditions.append("input_hash = {input_hash:String}")
-        params["input_hash"] = input_hash
+    # TODO: починить проблему с input_hash: запрос падает из-за отсутствия такого столбца
+    # if input_hash:
+    #     conditions.append("input_hash = {input_hash:String}")
+    #     params["input_hash"] = input_hash
 
     if query and query != "*":
         conditions.append("body ILIKE {query:String}")
@@ -415,13 +416,22 @@ async def search_logs_ch(
 
     where = " AND ".join(conditions)
     sql = f"""
-        SELECT event_id, event_type, timestamp, project_id, model, name, trace_id, session_id, input_hash, body
+        SELECT event_id, event_type, timestamp, project_id, model, name, trace_id, session_id, body
         FROM {cfg.database}.{cfg.table}
         WHERE {where}
         ORDER BY timestamp DESC
         LIMIT {min(limit, 500)}
         FORMAT JSON
     """
+    # TODO: починить проблему с input_hash: запрос падает из-за отсутствия такого столбца
+    # sql = f"""
+    #     SELECT event_id, event_type, timestamp, project_id, model, name, trace_id, session_id, input_hash, body
+    #     FROM {cfg.database}.{cfg.table}
+    #     WHERE {where}
+    #     ORDER BY timestamp DESC
+    #     LIMIT {min(limit, 500)}
+    #     FORMAT JSON
+    # """
 
     try:
         async with httpx.AsyncClient(timeout=30) as client:
