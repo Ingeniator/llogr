@@ -68,6 +68,12 @@
   <div class="row">
     <div><label>Public Key</label><input type="text" id="pk" placeholder="pk-..."></div>
     <div><label>Secret Key</label><input type="text" id="sk" placeholder="sk-..."></div>
+    <div style="flex:0 0 auto; min-width:180px; align-self:end; padding-bottom:8px;">
+      <label style="display:flex; align-items:center; gap:8px; margin-bottom:0; font-weight:600;">
+        <input type="checkbox" id="use_super_admin">
+        Use SUPER_ADMIN
+      </label>
+    </div>
   </div>
 </div>
 
@@ -178,6 +184,15 @@ function authHeader() {
   if (pk) return 'Basic ' + btoa(pk + ':' + sk);
   return '';  // no Basic auth — rely on JWT headers injected by nginx
 }
+function requestHeaders(extra = {}) {
+  const headers = { ...extra };
+  const auth = authHeader();
+  if (auth) headers['Authorization'] = auth;
+  if (document.getElementById('use_super_admin')?.checked) {
+    headers['X-Role'] = 'SUPER_ADMIN';
+  }
+  return headers;
+}
 function esc(s) { const d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
 
 // ── Tabs ──
@@ -278,7 +293,7 @@ async function searchEvents() {
   params.set('limit', '100');
   try {
     const resp = await fetch(BASE + '/api/public/logs/search?' + params, {
-      headers: { 'Authorization': authHeader() }
+      headers: requestHeaders()
     });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
@@ -297,7 +312,7 @@ async function listEvents() {
   params.set('limit', '100');
   try {
     const resp = await fetch(BASE + '/api/public/logs/search?' + params, {
-      headers: { 'Authorization': authHeader() }
+      headers: requestHeaders()
     });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
@@ -415,7 +430,7 @@ async function downloadEventsJsonl() {
     try {
       const resp = await fetch(BASE + '/api/public/logs/urls', {
         method: 'POST',
-        headers: { 'Authorization': authHeader(), 'Content-Type': 'application/json' },
+        headers: requestHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ keys: currentSearchKeys })
       });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -460,7 +475,7 @@ async function loadLogs() {
   if (h) params.set('input_hash', h);
   try {
     const resp = await fetch(BASE + '/api/public/logs/list?' + params, {
-      headers: { 'Authorization': authHeader() }
+      headers: requestHeaders()
     });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
@@ -511,7 +526,7 @@ async function fullTextSearch() {
   if (h) params.set('input_hash', h);
   try {
     const resp = await fetch(BASE + '/api/public/logs/search?' + params, {
-      headers: { 'Authorization': authHeader() }
+      headers: requestHeaders()
     });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     const data = await resp.json();
@@ -529,7 +544,7 @@ function toggleAll(master) { document.querySelectorAll('.sel').forEach(c => c.ch
 async function fetchFileEvents(keys) {
   const resp = await fetch(BASE + '/api/public/logs/urls', {
     method: 'POST',
-    headers: { 'Authorization': authHeader(), 'Content-Type': 'application/json' },
+    headers: requestHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ keys })
   });
   if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -564,7 +579,7 @@ async function getIndex() {
   try {
     const resp = await fetch(BASE + '/api/public/logs/urls', {
       method: 'POST',
-      headers: { 'Authorization': authHeader(), 'Content-Type': 'application/json' },
+      headers: requestHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ keys })
     });
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
