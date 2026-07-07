@@ -216,12 +216,15 @@ def _extract_cost(body: dict) -> tuple[float, float, float]:
 
 def _extract_finish_reason(body: dict) -> str:
     output = body.get("output")
-    if not isinstance(output, dict):
-        return ""
-    choices = output.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        return str(choices[0].get("finish_reason") or "")
-    return ""
+    if isinstance(output, dict):
+        choices = output.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            reason = choices[0].get("finish_reason")
+            if reason:
+                return str(reason)
+    # Fallback: OTel GenAI dialect (e.g. Google ADK) has no OpenAI-shaped
+    # output, so the otel route promotes it to a top-level body field.
+    return str(body.get("finishReason") or "")
 
 
 def _extract_retrieval_query(body: dict) -> str:
@@ -405,10 +408,9 @@ async def search_logs_ch(
     if trace_type:
         conditions.append("name = {trace_type:String}")
         params["trace_type"] = trace_type
-    # TODO: починить проблему с input_hash: запрос падает из-за отсутствия такого столбца
-    # if input_hash:
-    #     conditions.append("input_hash = {input_hash:String}")
-    #     params["input_hash"] = input_hash
+    if input_hash:
+        conditions.append("input_hash = {input_hash:String}")
+        params["input_hash"] = input_hash
 
     if query and query != "*":
         conditions.append("body ILIKE {query:String}")
@@ -416,22 +418,13 @@ async def search_logs_ch(
 
     where = " AND ".join(conditions)
     sql = f"""
-        SELECT event_id, event_type, timestamp, project_id, model, name, trace_id, session_id, body
+        SELECT event_id, event_type, timestamp, project_id, model, name, trace_id, session_id, input_hash, body
         FROM {cfg.database}.{cfg.table}
         WHERE {where}
         ORDER BY timestamp DESC
         LIMIT {min(limit, 500)}
         FORMAT JSON
     """
-    # TODO: починить проблему с input_hash: запрос падает из-за отсутствия такого столбца
-    # sql = f"""
-    #     SELECT event_id, event_type, timestamp, project_id, model, name, trace_id, session_id, input_hash, body
-    #     FROM {cfg.database}.{cfg.table}
-    #     WHERE {where}
-    #     ORDER BY timestamp DESC
-    #     LIMIT {min(limit, 500)}
-    #     FORMAT JSON
-    # """
 
     try:
         async with httpx.AsyncClient(timeout=30) as client:
@@ -492,7 +485,10 @@ async def export_generations_ch(
         conditions = ["project_id = {project_id:String}"]
         params = {"project_id": project_id}
 
-    conditions.append("event_type = 'generation-create'")
+    # Include generation-update so that cross-batch streaming traces are exported.
+    # When create+update arrive in the same batch they are already merged at ingestion
+    # time; this catches the rare case where the update was flushed in a later batch.
+    conditions.append("event_type IN ('generation-create', 'generation-update')")
     conditions.append("timestamp >= {start:String}")
     params["start"] = start.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
     conditions.append("timestamp <= {end:String}")
@@ -698,7 +694,7 @@ async def list_sessions_ch(
         params = {"project_id": project_id}
 
     conditions += [
-        "event_type IN ('generation-create', 'span-create')",
+        "event_type IN ('generation-create', 'generation-update', 'span-create', 'span-update')",
         "session_id != ''",
         "timestamp >= {start:String}",
         "timestamp <= {end:String}",
@@ -761,7 +757,7 @@ async def get_session_traces_ch(
         params = {"project_id": project_id}
 
     conditions += [
-        "event_type IN ('generation-create', 'span-create')",
+        "event_type IN ('generation-create', 'generation-update', 'span-create', 'span-update')",
         "session_id = {session_id:String}",
     ]
     params["session_id"] = session_id
