@@ -68,4 +68,5 @@ if __name__ == "__main__":
         timeout_worker_healthcheck=settings.server.timeout_worker_healthcheck,
         reload=settings.server.debug,
         log_level="debug" if settings.server.debug else "info",
+        log_config=None,
     )

@@ -846,6 +846,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "jinja2" },
+    { name = "logwarden", extra = ["structlog"] },
     { name = "opentelemetry-proto" },
     { name = "prometheus-fastapi-instrumentator" },
     { name = "protobuf" },
@@ -872,6 +873,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.135.1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "jinja2", specifier = ">=3.1.6" },
+    { name = "logwarden", extras = ["structlog"], specifier = ">=0.10.0" },
     { name = "opentelemetry-proto", specifier = ">=1.40.0" },
     { name = "prometheus-fastapi-instrumentator", specifier = ">=7.0.0" },
     { name = "protobuf", specifier = ">=5.0.0" },
@@ -913,6 +915,20 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/9d/c5/7d7bd50ac744bc209a4bcbeb74660d7ae450a44441737efe92ee9d8ea6a7/locust-2.43.3.tar.gz", hash = "sha256:b5d2c48f8f7d443e3abdfdd6ec2f7aebff5cd74fab986bcf1e95b375b5c5a54b", size = 1445349, upload-time = "2026-02-12T09:55:34.591Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/3d/d2/dc5379876d3a481720803653ea4d219f0c26f2d2b37c9243baaa16d0bc79/locust-2.43.3-py3-none-any.whl", hash = "sha256:e032c119b54a9d984cb74a936ee83cfd7d68b3c76c8f308af63d04f11396b553", size = 1463473, upload-time = "2026-02-12T09:55:31.727Z" },
+]
+
+[[package]]
+name = "logwarden"
+version = "0.10.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/02/83/539b22030bb140b3d2eaf563b028ceef128dbede13ccecddde60998c63f0/logwarden-0.10.0.tar.gz", hash = "sha256:235bfe9b7a77112b0ef3772524c4130b0154c7f90c104f5140e129d66f54778c", size = 432301, upload-time = "2026-11-22T13:14:00.251Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/05/97/8594b8dee25a69dcaa4e1a6a5c75cdebe51efc06c9d0755b6f578d8c1eb6/logwarden-0.10.0-py3-none-any.whl", hash = "sha256:0062509e05ad60721ab9819ac66fd2a84f27b1ce9418161d55e89b8c7a37395f", size = 96412, upload-time = "2026-11-22T13:13:59.135Z" },
+]
+
+[package.optional-dependencies]
+structlog = [
+    { name = "structlog" },
 ]
 
 [[package]]
