@@ -60,15 +60,15 @@ async def ensure_bucket(settings: Settings) -> None:
             except client.exceptions.ClientError as e:
                 code = int(e.response["Error"].get("Code", 0))
                 if code == 403:
-                    logger.error("s3_bucket_access_denied", bucket=s3_cfg.bucket)
+                    logger.error("s3_bucket_access_denied", **{"aws.s3.bucket": s3_cfg.bucket, "error.type": "access_denied"})
                     return
                 if code == 404:
                     await client.create_bucket(Bucket=s3_cfg.bucket)
-                    logger.info("s3_bucket_created", bucket=s3_cfg.bucket)
+                    logger.info("s3_bucket_created", **{"aws.s3.bucket": s3_cfg.bucket})
                 else:
                     raise
     except Exception as e:
-        logger.error("s3_ensure_bucket_failed", bucket=s3_cfg.bucket, error=str(e))
+        logger.error("s3_ensure_bucket_failed", exc_info=e, **{"aws.s3.bucket": s3_cfg.bucket})
 
     if s3_cfg.cors_origins:
         try:
@@ -86,9 +86,9 @@ async def ensure_bucket(settings: Settings) -> None:
                         ]
                     },
                 )
-                logger.info("s3_cors_configured", bucket=s3_cfg.bucket, origins=s3_cfg.cors_origins)
+                logger.info("s3_cors_configured", cors_origins=s3_cfg.cors_origins, **{"aws.s3.bucket": s3_cfg.bucket})
         except Exception as e:
-            logger.error("s3_cors_failed", bucket=s3_cfg.bucket, error=str(e))
+            logger.error("s3_cors_failed", exc_info=e, **{"aws.s3.bucket": s3_cfg.bucket})
 
 S3_KEY_TS_FORMAT = "%Y%m%dT%H%M%SZ"
 
@@ -296,7 +296,7 @@ async def save_batch_to_s3(
             S3_SAVE_ERRORS.inc()
             raise
 
-    logger.info("saved_batch_to_s3", bucket=s3_cfg.bucket, key=key)
+    logger.info("saved_batch_to_s3", **{"aws.s3.bucket": s3_cfg.bucket, "aws.s3.key": key})
     return key
 
 
@@ -456,7 +456,7 @@ async def get_session_traces_s3(
                 resp = await client.get_object(Bucket=s3_cfg.bucket, Key=key)
                 raw = await resp["Body"].read()
             except Exception as exc:
-                logger.warning("s3_session_traces_fetch_failed", key=key, error=str(exc))
+                logger.warning("s3_session_traces_fetch_failed", exc_info=exc, **{"aws.s3.key": key})
                 continue
             for line in raw.decode().splitlines():
                 line = line.strip()

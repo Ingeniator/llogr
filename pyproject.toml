@@ -39,3 +39,7 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+
+[tool.logwarden]
+profile = "standard"
+fields = "logwarden-fields.yaml"

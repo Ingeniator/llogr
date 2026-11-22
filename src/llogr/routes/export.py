@@ -44,8 +44,8 @@ async def export_generations(
     logger.info(
         "export_requested",
         project_id=auth.public_key,
-        start=start.isoformat(),
-        end=end.isoformat(),
+        period_start=start.isoformat(),
+        period_end=end.isoformat(),
     )
 
     return StreamingResponse(
