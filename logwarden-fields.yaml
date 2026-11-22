@@ -135,15 +135,15 @@ groups:
         stability: development
         brief: Billing period label.
         examples: ["2026-11"]
-      - id: group_count
+      - id: billing_group_count
         type: int
         stability: development
         brief: Number of billing groups in a summary or export.
-      - id: user_count
+      - id: billing_user_count
         type: int
         stability: development
         brief: Number of users in a summary or export.
-      - id: user_limit
+      - id: billing_user_limit
         type: int
         stability: development
         brief: Maximum number of users a CSV export includes.

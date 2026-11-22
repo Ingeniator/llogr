@@ -128,8 +128,8 @@ async def billing_summary(
         "billing_summary",
         project_id=auth.public_key,
         billing_period=period_label,
-        group_count=len(data["groups"]),
-        user_count=len(data["users"]),
+        billing_group_count=len(data["groups"]),
+        billing_user_count=len(data["users"]),
     )
 
     return {"period": period_label, **data}
@@ -177,7 +177,7 @@ async def billing_export(
             "billing_export_truncated",
             project_id=auth.public_key,
             billing_period=period_label,
-            user_limit=_CSV_EXPORT_USER_LIMIT,
+            billing_user_limit=_CSV_EXPORT_USER_LIMIT,
         )
 
     def _generate():
@@ -203,8 +203,8 @@ async def billing_export(
         "billing_export",
         project_id=auth.public_key,
         billing_period=period_label,
-        group_count=len(data["groups"]),
-        user_count=len(data["users"]),
+        billing_group_count=len(data["groups"]),
+        billing_user_count=len(data["users"]),
     )
 
     filename = f"billing-{_UNSAFE_FILENAME_RE.sub('_', period_label)}.csv"
