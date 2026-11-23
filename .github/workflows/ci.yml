@@ -27,3 +27,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           logs: logs.jsonl
+      # Static check of every log call in the code, including the ones the tests never run:
+      # formatted event names, banned field names (error=, status=), secrets as fields, print().
+      - run: uv run logwarden lint-code src entrypoint.py
+        if: ${{ !cancelled() }}
