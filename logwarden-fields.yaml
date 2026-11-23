@@ -59,11 +59,11 @@ groups:
         stability: development
         brief: Langfuse observation id of a merged generation.
       - id: stored_to
-        type: string  # a list; logwarden 0.10 checks lists as JSON strings
+        type: string[]
         stability: development
         brief: Storage backends a batch was written to.
       - id: failed_targets
-        type: string  # a list; logwarden 0.10 checks lists as JSON strings
+        type: string[]
         stability: development
         brief: Storage backends that failed to store a batch.
       - id: clickstream_target
@@ -92,7 +92,7 @@ groups:
         stability: development
         brief: Days after which S3 objects expire.
       - id: cors_origins
-        type: string  # a list; logwarden 0.10 checks lists as JSON strings
+        type: string[]
         stability: development
         brief: Origins allowed by the bucket CORS configuration.
       # media

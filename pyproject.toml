@@ -20,7 +20,7 @@ dependencies = [
     "duckdb-extensions",
     "duckdb-extension-httpfs",
     "jinja2>=3.1.6",
-    "logwarden[structlog]>=0.10.0",
+    "logwarden[structlog]>=0.10.2",
 ]
 
 [build-system]

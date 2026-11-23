@@ -23,7 +23,7 @@ jobs:
           LOGWARDEN_CAPTURE: logs.jsonl
       # Checks the captured logs against the logwarden standard ([tool.logwarden] in pyproject.toml).
       # Fails on violations; on pull requests the report compares with main's last run.
-      - uses: Ingeniator/logwarden@v0.10.1
+      - uses: Ingeniator/logwarden@v0.10.2
         if: ${{ !cancelled() }}
         with:
           logs: logs.jsonl
