@@ -140,8 +140,13 @@ def extract_trace_type(batch: list[IngestionEvent]) -> str:
 
 
 def sanitize_trace_type(name: str) -> str:
-    """Replace underscores with hyphens to keep S3 key parsing unambiguous."""
-    return name.replace("_", "-")
+    """Make a trace type safe to embed in an S3 key.
+
+    ``_`` separates key fields and ``/`` separates path segments, so both become ``-``.
+    Model names such as ``openai/gpt-4o`` would otherwise add path segments and break
+    ``parse_key_meta``.
+    """
+    return name.replace("_", "-").replace("/", "-")
 
 
 def _enrich_event(event: IngestionEvent, project_id: str, input_hash: str) -> dict:
@@ -346,7 +351,7 @@ async def list_batch_keys(
                     continue
                 if input_hash and meta.input_hash != input_hash:
                     continue
-                if trace_type and meta.trace_type != trace_type:
+                if trace_type and meta.trace_type != sanitize_trace_type(trace_type):
                     continue
                 results.append({
                     "key": key,
@@ -522,7 +527,7 @@ async def list_batch_urls(
                     continue
                 if input_hash and meta.input_hash != input_hash:
                     continue
-                if trace_type and meta.trace_type != trace_type:
+                if trace_type and meta.trace_type != sanitize_trace_type(trace_type):
                     continue
                 url = await client.generate_presigned_url(
                     "get_object",

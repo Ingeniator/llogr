@@ -10,6 +10,7 @@ from llogr.s3 import (
     extract_input_hash,
     extract_trace_id,
     extract_trace_type,
+    parse_key_meta,
     sanitize_trace_type,
     save_batch_to_s3,
 )
@@ -108,6 +109,17 @@ def test_sanitize_trace_type():
     assert sanitize_trace_type("hello_world") == "hello-world"
     assert sanitize_trace_type("no-underscores") == "no-underscores"
     assert sanitize_trace_type("a_b_c") == "a-b-c"
+    assert sanitize_trace_type("openai/gpt-4o") == "openai-gpt-4o"
+    assert sanitize_trace_type("a/b_c/d") == "a-b-c-d"
+
+
+def test_slash_trace_type_key_is_parseable():
+    key = f"org/u1/s1_tr1_{sanitize_trace_type('openai/gpt-4o')}_abcd1234_20261019T064645Z_{'0' * 32}.jsonl"
+    assert key.count("/") == 2
+    meta = parse_key_meta(key)
+    assert meta is not None
+    assert meta.session_id == "s1"
+    assert meta.trace_type == "openai-gpt-4o"
 
 
 # --- save_batch_to_s3 ---
