@@ -275,7 +275,7 @@ The only path that deletes content on purpose is `drop-month`, guarded by the bi
 | 4 | Late batches for a compacted day become invisible (readers take only `part-*` once `_SUCCESS` exists) | The next run picks them up as leftovers, writes `part-N+1` plus `_manifest-N+1.json`, and rebuilds D's daily billing file. |
 | 5 | Unreadable data is silently dropped | No `ignore_errors`. A file that fails to read stays in place, is left out of the manifest (so it's never moved), and is reported in a metric and a log line. Keys that don't match a known layout are never touched. |
 | 6 | Type guessing loses fields or precision (UUID typing, floats, new body fields) | One fixed schema with `VARCHAR` ids. Every row keeps the original event in **`raw`**, so it can always be reproduced. |
-| 7 | Two compaction runs at once | k8s CronJob with `concurrencyPolicy: Forbid` (one runner). As a backup, a `_control/_LOCK` object with run id and start time; a stale lock older than the job timeout may be taken over. |
+| 7 | Two compaction runs at once | k8s CronJob with `concurrencyPolicy: Forbid` is the main guard. **OBS ignores `If-None-Match: *` (measured 2026-12-01)**, so `_control/_LOCK` can't be an atomic lock. It's a best-effort check instead: if a fresh lock exists, exit; otherwise write it with a run id, wait 5 s, read it back, and exit if the run id isn't ours. Before writing any `part-N`, HEAD it and abort if it exists. A stale lock older than `activeDeadlineSeconds` may be taken over. Manual runs (`kubectl create job --from=cronjob/…` bypasses `Forbid`) only while the CronJob is suspended. |
 | 8 | A bug in compaction itself | **Trash with retention:** originals stay in `trash/dt=D/` for `trash_retention_days` (e.g. 7). That's a window to fix the bug, delete the bad `part-*` files, move the originals back and re-compact. |
 | 9 | Duplicate removal drops a distinct event | Only rows with the same `id` **and** byte-identical `raw` are removed. Same `id` with different content is kept and counted. The number removed is recorded in the manifest and checked in verification. |
 
@@ -293,10 +293,11 @@ The only path that deletes content on purpose is `drop-month`, guarded by the bi
 - Resources: DuckDB memory limit and an `emptyDir` temp volume of at least 2× the largest owner-day (~370 MB of JSON on `lt-tagme` → 1 GiB is enough today).
 - Credentials need `PutObject`, `GetObject`, `ListBucket`, `CopyObject` and `DeleteObject`/`DeleteObjects` on `store_prefix` and `key_prefix`.
 
-**OBS checks before the first run** (`scripts/obs_ops_probe.py`; writes and deletes only under `{key_prefix}/_probe/`):
+**OBS checks before the first run** (`scripts/obs_ops_probe.py`; writes and deletes only under `{key_prefix}/_probe/`). Run on `lt-tagme` on 2026-12-01 (botocore 1.40.61): everything passed except `If-None-Match`.
 - `CopyObject` (including `MetadataDirective=REPLACE`) and multi-object `DeleteObjects` work with these credentials; LIST with `Delimiter` returns `CommonPrefixes`.
-- Whether OBS honours `If-None-Match: *` on PUT. If it does, `_control/_LOCK` is a real lock. If not, the CronJob's `concurrencyPolicy: Forbid` is the only guard.
-- Newer botocore sends CRC32 checksums, which OBS may reject. `DeleteObjects` is the call most likely to hit this. llogr's client already sets `request_checksum_calculation="when_required"`. If it still fails, the probe retries with an explicit `Content-MD5` header; if that fails too, compaction uses single deletes.
+- Whether OBS honours `If-None-Match: *` on PUT. **It doesn't**, so the lock is best-effort (safety row 7).
+- Newer botocore sends CRC32 checksums, which OBS may reject. With llogr's client config (`request_checksum_calculation="when_required"`), **`DeleteObjects` works on OBS**, so compaction uses batch deletes (up to 1,000 keys per call).
+- `CopyObject` keeps size and ETag (checked on a 6 MB object) and sets a new `LastModified`, as the media decision assumed. `MetadataDirective=REPLACE` works. LIST with `Delimiter` returns `CommonPrefixes`.
 
 **Metrics:**
 - `llogr_compaction_last_success_day`: the newest day with `_SUCCESS`.
@@ -398,6 +399,10 @@ Decided (kept for the record):
 - ~~Migration sign-off~~: after the migration checks pass, the operator sets `LLOGR_MIGRATION_PURGE_LEGACY=true` in the compaction CronJob env.
 
 To verify on OBS (scripts in `scripts/`):
-1. **OBS operations:** `obs_ops_probe.py` checks CopyObject, DeleteObjects (CRC32 vs Content-MD5), single delete, LIST with Delimiter, and `If-None-Match`.
-2. **Ingest latency with Parquet:** `parquet_write_bench.py --batches 200 [--upload]` measures the added p50/p95 per batch against today's JSONL (DuckDB, and pyarrow if installed) on real batches.
-3. **Legacy key timestamps:** `legacy_ts_check.py` (LIST only) compares the key `ts` with OBS `LastModified` and reports clock-ahead cases and batches that would change day or month.
+1. ~~**OBS operations**~~ (`obs_ops_probe.py`, 2026-12-01): CopyObject, DeleteObjects, single delete and LIST with Delimiter work. `If-None-Match` is ignored → best-effort lock (safety row 7).
+2. ~~**Ingest latency with Parquet**~~ (`parquet_write_bench.py`, 200 real batches, 2026-12-01): median 2 rows / 72.6 KB JSONL per batch, Parquet 38.6 KB (−47 %). DuckDB adds **p50 91 ms, p95 194 ms, max 393 ms** per batch (temp files + `read_json_auto` type inference). **Accepted:** ingest is ~220 batches/day (peak ~2,800), and SDK clients flush in the background. Two rules for the implementation:
+   - Run the Parquet write in `asyncio.to_thread`: DuckDB is synchronous and would otherwise block the event loop for the whole write.
+   - Use the fixed schema (`read_json(columns=…)`) instead of `read_json_auto`, which skips type inference and should cut most of the cost. pyarrow (not installed today) is the fallback if latency matters later.
+3. ~~**Legacy key timestamps**~~ (`legacy_ts_check.py`, 2026-12-01): across all 32,341 legacy batch keys, OBS `LastModified` − key `ts` is min 0.2 s, p50 1.4 s, p99 3.3 s, max 7.9 s. No replica clock ran ahead, and no batch would change day or month. **The key `ts` is reliable** as `ingested_at` and for assigning legacy batches to days.
+
+All open questions are now closed.

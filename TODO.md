@@ -52,8 +52,10 @@ no lifecycle rules). The earlier hourly-layout attempt is on branch `wip/hourly-
       → remove legacy read path.
 - [ ] (Client side) OTEL agents should set `session.id`.
 
-- [ ] Run on OBS: `scripts/obs_ops_probe.py`, `scripts/parquet_write_bench.py --batches 200 --upload`,
-      `scripts/legacy_ts_check.py`; record results in the design doc.
+- [x] `scripts/obs_ops_probe.py` on OBS: all OK except `If-None-Match` (ignored) → best-effort `_LOCK` + HEAD before `part-N`.
+- [x] `scripts/parquet_write_bench.py` on OBS: DuckDB adds p50 91 ms / p95 194 ms per batch → accepted; write in
+      `asyncio.to_thread`, fixed schema instead of `read_json_auto`.
+- [x] `scripts/legacy_ts_check.py` on OBS: key ts reliable (delta 0.2–7.9 s, no day/month changes).
 - [ ] Chart: compaction CronJob (02:30 UTC, Forbid, deadline, DuckDB memory + emptyDir temp), config `compaction:` section.
 - [ ] Metrics + alerts (last success day, days pending, unreadable files, duplicates/conflicts, trash bytes, month reopened).
 - [ ] Integration tests (moto): crash injection per step, leftovers, month reopen, duplicates, billing equality,
