@@ -12,6 +12,41 @@
 - Keys have no date in them, so listing, search and session lookup must `LIST` an owner's whole history and then `GET` each batch.
 - ClickHouse keeps data for only 90 days, so billing for older months is lost. S3 holds the only long-term cost data (`_enrich_event` writes `cost`, `input_cost` and `output_cost` into every event), and it has no retention policy.
 
+## Benefits
+
+Numbers are from the `lt-tagme` measurements (see [Measured](#measured-lt-tagme-bucket-prefix-tagme-lt-ailogs-2026-12-01-storage_probepy)) and the OBS checks.
+
+**Fewer objects**
+- **About 70,000 objects become about 380.** Each day's batches collapse into one Parquet file per owner, plus a few billing and control files. The 11,686 `.sessions` pointer objects disappear completely.
+- **Listing gets fast.** A full listing takes 66 s today. Afterwards a read lists only the days it needs.
+- **The object count stops growing with traffic.** Today every request adds about 2 objects (a batch and a pointer), roughly 220–2,800 a day. Afterwards it grows only with the number of days and owners.
+
+**Hidden data becomes visible**
+- **8,683 batches (2.2 GB) come back.** They were written with a `/` in the trace type, so list and search can't see them today. The `sanitize_trace_type` fix stops new ones, and the migration brings the old ones back.
+
+**Storage and read speed**
+- **Files are about half the size.** A batch is 38.6 KB as Parquet against 72.6 KB as JSONL (median), and compacted day files compress further.
+- **Reads fetch only the bytes they need.** A filtered query read 204 KB of a 4.1 MB file in 0.16 s, against 0.90 s for a full scan. Day files are sorted by session, so looking up one session touches only a small part of a file.
+- **One format for every reader.** llogr, databridge and DuckDB all read the same Parquet files under one prefix (`{store_prefix}/logs/`).
+
+**Billing**
+- **S3 is the only source of truth.** Billing no longer depends on ClickHouse, which keeps data for only 90 days and doesn't remove duplicates.
+- **Billing history is permanent.** `billing/monthly` is written when a month closes and is never deleted, even after that month's logs are dropped.
+- **Client retries are no longer billed twice.** Compaction removes exact duplicates, and billing for uncompacted days applies the same rule, so a day's total doesn't change when it's compacted.
+- **You can see what the money was spent on.** You can go from a billing row to its sessions and download them as JSONL or CSV through `/export`.
+
+**Retention**
+- **Freeing space is one command.** `drop-month YYYY-MM` deletes a month's logs and media by prefix, with no lifecycle rules. It shows what it would delete by default and refuses to drop billing that hasn't been closed.
+
+**Safety**
+- **Compaction doesn't lose data.** Steps run in a strict order with a check after writing, only originals listed in a manifest are moved, originals stay in trash for 7 days, and the `raw` column keeps every event exactly as it arrived. Legacy data can't be purged until the sign-off flag is set.
+
+**What it costs**
+- **Slower ingest writes:** about 91 ms more per batch at p50 and 194 ms at p95. Clients send in the background, so users don't notice.
+- **A daily compaction job to run and monitor.** OBS has no atomic lock, so the CronJob's `concurrencyPolicy: Forbid` is the main guard against two runs at once.
+- **More code:** compaction, the migration, `drop-month` and the per-day read path.
+- **Brief duplicates in databridge while a day is being compacted** (accepted over a gap in the data).
+
 ## Decisions
 
 1. **Storage is Huawei OBS** (S3-compatible).
