@@ -318,3 +318,58 @@ def test_meta_key():
         access_key_id="a", secret_access_key="s",
     )
     assert _meta_key("pk", "m1", cfg) == "pk/media/m1.meta.json"
+
+
+# ---------------------------------------------------------------------------
+# Storage quota exceeded (OBS QuotaExceeded) → 507, no 500 traceback
+# ---------------------------------------------------------------------------
+
+
+def _quota_error(operation: str = "PutObject"):
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {"Error": {"Code": "QuotaExceeded", "Message": "Unknown"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+        operation,
+    )
+
+
+def test_post_media_quota_exceeded_returns_507(client, auth_headers):
+    session, mock_client = _mock_s3_client(head_returns_none=True)
+    mock_client.put_object = AsyncMock(side_effect=_quota_error())
+    with patch("llogr.routes.media._s3_session", return_value=session):
+        resp = client.post("/api/public/media", json=UPLOAD_BODY, headers=auth_headers)
+
+    assert resp.status_code == 507
+    assert resp.json() == {"detail": "storage quota exceeded"}
+    mock_client.generate_presigned_url.assert_not_called()
+
+
+def test_patch_media_quota_exceeded_returns_507(client, auth_headers):
+    session, mock_client = _mock_s3_client(head_returns_none=False, meta_body={"mediaId": MEDIA_ID})
+    mock_client.put_object = AsyncMock(side_effect=_quota_error())
+    with patch("llogr.routes.media._s3_session", return_value=session):
+        resp = client.patch(
+            f"/api/public/media/{MEDIA_ID}",
+            json={"uploadedAt": "2026-12-01T00:00:00Z", "uploadHttpStatus": 200},
+            headers=auth_headers,
+        )
+
+    assert resp.status_code == 507
+
+
+def test_post_media_other_s3_error_still_500(auth_headers):
+    from botocore.exceptions import ClientError
+    from fastapi.testclient import TestClient
+
+    session, mock_client = _mock_s3_client(head_returns_none=True)
+    mock_client.put_object = AsyncMock(side_effect=ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "denied"}, "ResponseMetadata": {"HTTPStatusCode": 403}},
+        "PutObject",
+    ))
+    with patch("llogr.routes.media._s3_session", return_value=session):
+        resp = TestClient(app, raise_server_exceptions=False).post(
+            "/api/public/media", json=UPLOAD_BODY, headers=auth_headers
+        )
+
+    assert resp.status_code == 500
