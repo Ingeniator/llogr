@@ -69,7 +69,7 @@ async def search(
     )
     keys = [f["key"] for f in keys_meta]
 
-    logger.info("search_scope", query=q, backend="duckdb", files=len(keys))
+    logger.info("search_scope", query_length=len(q or ""), search_backend="duckdb", files_scanned=len(keys))
 
     if not keys:
         return {"results": [], "files_scanned": 0, "backend": "duckdb"}

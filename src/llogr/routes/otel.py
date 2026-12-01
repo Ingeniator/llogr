@@ -361,7 +361,7 @@ async def otel_ingest(
     if events:
         await ingest(events, auth, session_id=x_session_id, agent_name=x_agent_name)
 
-    logger.info("otel_ingest", spans=len(events))
+    logger.info("otel_ingest", span_count=len(events))
 
     resp = ExportTraceServiceResponse()
     return Response(

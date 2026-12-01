@@ -64,7 +64,7 @@ def _merge_update_events(batch: list[IngestionEvent]) -> list[IngestionEvent]:
             logger.debug(
                 "merged_generation_update",
                 body_id=body_id,
-                updates=len(updates),
+                update_count=len(updates),
             )
         else:
             standalone_updates.extend(updates)
@@ -110,7 +110,7 @@ async def ingest(
             from llogr.s3 import save_batch_to_s3
             key = await save_batch_to_s3(batch, auth, settings, session_id=session_id, request_id=request_id, input_hash=input_hash)
             stored_to.append("s3")
-            logger.info("stored_to_s3", key=key)
+            logger.info("stored_to_s3", **{"aws.s3.key": key})
         except Exception:
             logger.exception("store_s3_failed")
             failed.append("s3")
@@ -135,7 +135,7 @@ async def ingest(
             )
             for cfg, result in zip(targets, results):
                 if isinstance(result, Exception):
-                    logger.error("store_clickstream_failed", target=cfg.name or cfg.api_url, error=str(result))
+                    logger.error("store_clickstream_failed", exc_info=result, clickstream_target=cfg.name or cfg.api_url)
             if any(isinstance(r, Exception) for r in results):
                 failed.append("clickstream")
             if any(not isinstance(r, Exception) for r in results):
@@ -155,5 +155,5 @@ async def ingest(
         asyncio.create_task(forward_batch(batch, auth, target))
 
     EVENTS_INGESTED.labels(project_id=auth.public_key).inc(len(batch))
-    logger.info("ingest_complete", events=len(batch), targets=stored_to, failed=failed)
+    logger.info("ingest_complete", event_count=len(batch), stored_to=stored_to, failed_targets=failed)
     return failed

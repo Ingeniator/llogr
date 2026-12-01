@@ -54,7 +54,7 @@ async def _startup():
     import sys
 
     pid = os.getpid()
-    logger = structlog.get_logger().bind(module="startup", pid=pid)
+    logger = structlog.get_logger().bind(**{"process.pid": pid})
 
     try:
         if "s3" in settings.features.store_backends:
@@ -77,7 +77,7 @@ async def _startup():
         rss_mb = usage.ru_maxrss / 1024
     else:
         rss_mb = usage.ru_maxrss / (1024 * 1024)
-    logger.info("worker_ready", rss_mb=round(rss_mb, 1), workers=settings.server.workers)
+    logger.info("worker_ready", rss_mb=round(rss_mb, 1), worker_count=settings.server.workers)
 app.include_router(billing_router)
 app.include_router(ingestion_router)
 app.include_router(scores_router)

@@ -1,0 +1,163 @@
+# Project-only log fields for logwarden (https://github.com/Ingeniator/logwarden).
+#
+# Add a field here only when ALL of these are true:
+#   - OTel semantic conventions have no name for it. Check
+#     https://opentelemetry.io/docs/specs/semconv/registry/attributes/ first.
+#   - It is snake_case, has no dots and doesn't start with a semconv
+#     namespace (http_, db_, url_, server_, user_, gen_ai_, ...).
+#   - It's safe to log: no secrets, personal data, prompts or raw bodies.
+groups:
+  - id: registry.llogr.log
+    type: attribute_group
+    display_name: llogr log fields
+    brief: Fields only llogr logs.
+    attributes:
+      # auth
+      - id: public_key
+        type: string
+        stability: development
+        brief: Langfuse public key of the caller (the project id; not a secret).
+        examples: ["pk-lf-1234"]
+      - id: is_org_admin
+        type: boolean
+        stability: development
+        brief: The caller authenticated as an organisation admin.
+      - id: is_super_admin
+        type: boolean
+        stability: development
+        brief: The caller authenticated as a super admin.
+      - id: auth_source
+        type: string
+        stability: development
+        brief: Where the credentials came from (header set by the gateway, or HTTP Basic auth).
+        examples: ["header", "basic"]
+      - id: auth_reject_reason
+        type: string
+        stability: development
+        brief: Why a request was rejected as unauthenticated.
+        examples: ["no_authorization_header", "malformed_credentials"]
+      - id: auth_scheme
+        type: string
+        stability: development
+        brief: Scheme of an Authorization header that wasn't Basic.
+        examples: ["Bearer"]
+      # ingestion and forwarding
+      - id: event_count
+        type: int
+        stability: development
+        brief: Number of ingestion events in a batch.
+      - id: span_count
+        type: int
+        stability: development
+        brief: Number of trace spans in a batch.
+      - id: update_count
+        type: int
+        stability: development
+        brief: Number of generation-update events merged into one generation.
+      - id: body_id
+        type: string
+        stability: development
+        brief: Langfuse observation id of a merged generation.
+      - id: stored_to
+        type: string[]
+        stability: development
+        brief: Storage backends a batch was written to.
+      - id: failed_targets
+        type: string[]
+        stability: development
+        brief: Storage backends that failed to store a batch.
+      - id: clickstream_target
+        type: string
+        stability: development
+        brief: Name (or URL) of the clickstream destination.
+      - id: retry_attempt
+        type: int
+        stability: development
+        brief: Number of the attempt that failed and will be retried (1-based).
+      - id: retry_delay_s
+        type: double
+        stability: development
+        brief: Seconds until the next attempt.
+      - id: column_name
+        type: string
+        stability: development
+        brief: ClickHouse column a migration adds.
+      # S3
+      - id: s3_prefix
+        type: string
+        stability: development
+        brief: Key prefix an S3 lifecycle rule applies to.
+      - id: expiration_days
+        type: int
+        stability: development
+        brief: Days after which S3 objects expire.
+      - id: cors_origins
+        type: string[]
+        stability: development
+        brief: Origins allowed by the bucket CORS configuration.
+      # media
+      - id: media_id
+        type: string
+        stability: development
+        brief: Langfuse media id.
+      - id: langfuse_trace_id
+        type: string
+        stability: development
+        brief: Langfuse trace id the request refers to (not the W3C trace_id of this request).
+      # search, export, billing
+      - id: query_length
+        type: int
+        stability: development
+        brief: Length of the full-text search query (the query itself isn't logged).
+      - id: search_backend
+        type: string
+        stability: development
+        brief: Backend that runs a search.
+        examples: ["duckdb", "clickhouse"]
+      - id: files_scanned
+        type: int
+        stability: development
+        brief: Number of S3 batch files a search scans.
+      - id: project_id
+        type: string
+        stability: development
+        brief: Project the request is for (its Langfuse public key).
+      - id: period_start
+        type: string
+        stability: development
+        brief: Start of the requested time range (ISO-8601).
+      - id: period_end
+        type: string
+        stability: development
+        brief: End of the requested time range (ISO-8601).
+      - id: billing_period
+        type: string
+        stability: development
+        brief: Billing period label.
+        examples: ["2026-11"]
+      - id: billing_group_count
+        type: int
+        stability: development
+        brief: Number of billing groups in a summary or export.
+      - id: billing_user_count
+        type: int
+        stability: development
+        brief: Number of users in a summary or export.
+      - id: billing_user_limit
+        type: int
+        stability: development
+        brief: Maximum number of users a CSV export includes.
+      # process
+      - id: rss_mb
+        type: double
+        stability: development
+        brief: Peak resident memory of the worker process, in MB.
+      - id: worker_count
+        type: int
+        stability: development
+        brief: Number of uvicorn workers configured.
+      - id: signal_name
+        type: string
+        stability: development
+        brief: Name of the signal a worker received.
+        examples: ["SIGTERM"]

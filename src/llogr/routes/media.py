@@ -142,7 +142,7 @@ async def get_upload_url(
         if s3_cfg.public_endpoint and s3_cfg.endpoint:
             upload_url = upload_url.replace(s3_cfg.endpoint, s3_cfg.public_endpoint, 1)
 
-    logger.info("media_upload_url_created", media_id=media_id, trace_id=body.traceId)
+    logger.info("media_upload_url_created", media_id=media_id, langfuse_trace_id=body.traceId)
     return GetUploadUrlResponse(uploadUrl=upload_url, mediaId=media_id)
 
 
@@ -181,7 +181,7 @@ async def patch_media(
             ContentType="application/json",
         )
 
-    logger.info("media_upload_confirmed", media_id=media_id, status=body.uploadHttpStatus)
+    logger.info("media_upload_confirmed", media_id=media_id, **{"http.response.status_code": body.uploadHttpStatus})
 
 
 # ---------------------------------------------------------------------------
