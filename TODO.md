@@ -56,6 +56,8 @@ no lifecycle rules). The earlier hourly-layout attempt is on branch `wip/hourly-
 - [x] `scripts/parquet_write_bench.py` on OBS: DuckDB adds p50 91 ms / p95 194 ms per batch → accepted; write in
       `asyncio.to_thread`, fixed schema instead of `read_json_auto`.
 - [x] `scripts/legacy_ts_check.py` on OBS: key ts reliable (delta 0.2–7.9 s, no day/month changes).
+- [ ] `obs_ops_probe.py --timing` on lt-tagme and production; replace the assumed copy time / parallel speed-up
+      in the compaction time estimate.
 - [ ] Chart: compaction CronJob (02:30 UTC, Forbid, deadline, DuckDB memory + emptyDir temp), config `compaction:` section.
 - [ ] Metrics + alerts (last success day, days pending, unreadable files, duplicates/conflicts, trash bytes, month reopened).
 - [ ] Integration tests (moto): crash injection per step, leftovers, month reopen, duplicates, billing equality,

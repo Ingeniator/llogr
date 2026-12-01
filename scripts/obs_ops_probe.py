@@ -7,6 +7,10 @@ LIST with Delimiter, and conditional PUT (If-None-Match, for the compaction lock
 Writes only under {key_prefix}/_probe/obs-ops-<random>/ and deletes everything it wrote.
 
     python3 obs_ops_probe.py --config /etc/tagme/configMap/config.yaml
+    python3 obs_ops_probe.py --config ... --timing [--timing-objects 64] [--parallel 16] [--object-kb 170]
+
+--timing also measures per-request latency and throughput of GET, CopyObject and DeleteObjects,
+one at a time and with --parallel threads, to replace the guesses in the compaction time estimate.
 """
 from __future__ import annotations
 
@@ -14,8 +18,11 @@ import argparse
 import base64
 import hashlib
 import os
+import statistics
 import sys
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import boto3
@@ -65,6 +72,14 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=os.getenv("LLOGR_CONFIG", "config.yaml"))
     ap.add_argument("--keep", action="store_true", help="don't clean up (debugging)")
+    ap.add_argument("--timing", action="store_true", help="also time GET / CopyObject / DeleteObjects")
+    ap.add_argument("--timing-objects", type=int, default=64, help="objects per timing test (default 64)")
+    ap.add_argument("--parallel", type=int, default=16, help="threads for the parallel timing (default 16)")
+    ap.add_argument("--object-kb", type=int, default=170, help="object size for timing (default 170 KB, avg legacy batch)")
+    ap.add_argument("--est-batches", type=int, default=32341,
+                    help="legacy batch count for the estimate (from storage_probe.py count; default lt-tagme)")
+    ap.add_argument("--est-pointers", type=int, default=11686, help="legacy .sessions pointer count (default lt-tagme)")
+    ap.add_argument("--est-media", type=int, default=26039, help="legacy media object count (default lt-tagme)")
     args = ap.parse_args()
 
     s3_cfg = load_config(args.config).s3
@@ -190,6 +205,75 @@ def main() -> None:
             record("If-None-Match honoured", False, "this botocore has no IfNoneMatch parameter")
         except Exception as e:  # noqa: BLE001
             record("If-None-Match honoured", False, f"first PUT failed: {err(e)}")
+
+        # 7. Timing (optional)
+        if args.timing:
+            print(f"\n[7] Timing: {args.timing_objects} objects of {args.object_kb} KB, 1 thread vs {args.parallel} threads")
+            n, body = args.timing_objects, os.urandom(args.object_kb * 1024)
+            tdir = f"{base}timing/"
+            src_keys = [f"{tdir}src/{i:05d}.bin" for i in range(n)]
+
+            def timed(fn, key):
+                t0 = time.perf_counter()
+                fn(key)
+                return time.perf_counter() - t0
+
+            def run(label, fn, keys, threads):
+                t0 = time.perf_counter()
+                if threads == 1:
+                    lat = [timed(fn, k) for k in keys]
+                else:
+                    with ThreadPoolExecutor(threads) as ex:
+                        lat = list(ex.map(lambda k: timed(fn, k), keys))
+                wall = time.perf_counter() - t0
+                lat_ms = sorted(x * 1000 for x in lat)
+                p95 = lat_ms[min(len(lat_ms) - 1, int(0.95 * (len(lat_ms) - 1) + 0.5))]
+                rate = len(keys) / wall
+                print(f"  {label:<26} p50 {statistics.median(lat_ms):7.1f} ms  p95 {p95:7.1f} ms  "
+                      f"{rate:7.1f} obj/s  wall {wall:6.2f} s")
+                return rate
+
+            try:
+                def do_put(k):
+                    client.put_object(Bucket=bucket, Key=k, Body=body)
+                    written.add(k)
+                with ThreadPoolExecutor(args.parallel) as ex:
+                    list(ex.map(do_put, src_keys))
+
+                rates = {}
+                for threads in (1, args.parallel):
+                    tag = f"x{threads}"
+                    rates[f"get {tag}"] = run(f"GET {tag}", lambda k: client.get_object(Bucket=bucket, Key=k)["Body"].read(),
+                                              src_keys, threads)
+
+                    def do_copy(k, tag=tag):
+                        dst = k.replace("/src/", f"/copy-{tag}/")
+                        client.copy_object(Bucket=bucket, Key=dst, CopySource={"Bucket": bucket, "Key": k})
+                        written.add(dst)
+                    rates[f"copy {tag}"] = run(f"CopyObject {tag}", do_copy, src_keys, threads)
+
+                # batch delete of the copies (one call per --parallel copy set)
+                copies = sorted(k for k in written if "/copy-" in k)
+                t0 = time.perf_counter()
+                for i in range(0, len(copies), 1000):
+                    chunk = copies[i:i + 1000]
+                    client.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": k} for k in chunk], "Quiet": True})
+                    written.difference_update(chunk)
+                dt = time.perf_counter() - t0
+                print(f"  {'DeleteObjects':<26} {len(copies)} keys in {dt:.2f} s ({len(copies) / dt:.0f} obj/s)")
+
+                g1, gp = rates["get x1"], rates[f"get x{args.parallel}"]
+                c1, cp = rates["copy x1"], rates[f"copy x{args.parallel}"]
+                print(f"\n  speed-up with {args.parallel} threads: GET {gp / g1:.1f}x, CopyObject {cp / c1:.1f}x")
+                b, m = args.est_batches, args.est_media
+                print(f"  migration estimate ({b:,} batches read + moved; {m:,} media objects × ~3 ops;"
+                      f" {args.est_pointers:,} pointers deleted in batches):")
+                for label, g, c in (("1 thread", g1, c1), (f"{args.parallel} threads", gp, cp)):
+                    secs = b / g + b / c + m * 3 / c
+                    print(f"    {label:<11} ~{secs / 60:.0f} min of S3 time (+ DuckDB processing)")
+                record("Timing", True, f"GET {gp:.0f} obj/s, Copy {cp:.0f} obj/s with {args.parallel} threads")
+            except Exception as e:  # noqa: BLE001
+                record("Timing", False, err(e))
 
     finally:
         if args.keep:

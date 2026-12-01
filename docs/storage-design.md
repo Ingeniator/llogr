@@ -394,6 +394,43 @@ Migration is the compaction job reading the legacy backlog (see Write path), wit
 
 Watch the OBS request rate during the backlog run. The job should be throttled (a limited number of days per run) and resumable (`_SUCCESS` per day).
 
+## Compaction time estimate
+
+An estimate from the `lt-tagme` measurements, not a timed run:
+- Listing ran at about 1,000 objects/s (70k objects in 66 s).
+- A GET took about 130 ms one at a time (200 batches in 30 s).
+- An average legacy batch is about 170 KB, and the largest owner-day is about 370 MB of JSON.
+
+`CopyObject` time and the speed-up from parallel requests are **assumed** (copy ≈ GET, 16 threads). `scripts/obs_ops_probe.py --timing` measures both and prints the migration estimate for a given environment.
+
+**Daily run:**
+
+| Step | Typical day (~220 files) | Peak day (~2,800 files) |
+|---|---|---|
+| List the day folder | <1 s | ~3 s |
+| Read the files (16 in parallel) | ~2 s | ~25 s |
+| DuckDB: dedup, sort, write Parquet (~40 MB / ~400 MB) | ~5 s | ~30–60 s |
+| Verify, billing file, manifest, `_SUCCESS` | ~2 s | ~5 s |
+| Move originals to trash (copy, then batch delete) | ~3 s | ~30 s |
+| **Total** | **~15–30 s** | **~2–3 min** |
+
+Even one request at a time, a peak day takes about 10–12 minutes.
+
+**Migration of the `lt-tagme` backlog (one time):**
+
+| Work | Objects | 1 at a time | 16 in parallel |
+|---|---|---|---|
+| Read legacy batches | 32,341 (5.5 GB) | ~70 min | ~5–8 min |
+| DuckDB processing of 108 days | 5.5 GB JSON | ~5–10 min | same |
+| Move batches to trash | 32,341 copies + deletes | ~60–80 min | ~5–8 min |
+| Delete pointers | 11,686 (12 batch deletes) | ~10 s | ~10 s |
+| Copy media, check it, move originals to trash | 26,039 objects, about 3 operations each | ~2.5 h | ~10–15 min |
+| **Total** | | **~4–5 h** | **~20–40 min** |
+
+- The migration runs in chunks (`max_days_per_run`, e.g. 15–30 days) so each run stays within `activeDeadlineSeconds`.
+- The trash purge 7 days later is about 60 batch-delete calls, which takes seconds.
+- Production gets its own estimate: run `storage_probe.py count` there, then `obs_ops_probe.py --timing` with those counts.
+
 ## Object count and request cost
 
 | | Objects kept | Requests per day |
