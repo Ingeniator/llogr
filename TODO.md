@@ -12,7 +12,7 @@ no lifecycle rules). The earlier hourly-layout attempt is on branch `wip/hourly-
 - [x] Parquet range reads on OBS: session filter fetched 204 KB of 4.1 MB (2 ranged GETs).
 - [x] `duckdb --sessions 200`: no fb-* batches; sessionless traffic is OTEL → billing grain includes `trace_id`.
 - [x] `sanitize_trace_type` replaces `/` (`6b89fbd`).
-- [x] Decisions: media dropped with its month (not moved); daily compaction; S3 single source of truth for billing;
+- [x] Decisions: media in `{store_prefix}/media/{pk}/`, dropped with its month (by LastModified / lastUsedAt); daily compaction; S3 single source of truth for billing;
       one store prefix + Parquet at ingest (option B).
 
 ## Next steps
@@ -36,7 +36,10 @@ no lifecycle rules). The earlier hourly-layout attempt is on branch `wip/hourly-
 - [ ] `/logs/list` → metadata only (file-name fields / billing rows); `/logs` and `/logs/urls` → 410 Gone for one release, then remove.
 - [ ] Move `browser.html` to `/export` + `/logs/list`; update `load-tests/test_llogr.py`.
 - [ ] `llogr drop-month YYYY-MM` (refuses without `billing/monthly`; also drops media by `.meta.json` LastModified).
+- [ ] Media: `_media_key` → `{store_prefix}/media/{pk}/…`; lookup + dedup fall back to the legacy path until the copy is done.
 - [ ] Media dedup: on a dedup hit in `POST /api/public/media`, rewrite `.meta.json` with `lastUsedAt` (before the first drop-month).
+- [ ] Migration: copy legacy media pairs (`.bin` first) to `{store_prefix}/media/`, keep original time for drop-month,
+      verify, move originals to trash; then remove the fallback and the legacy read path.
 - [ ] Legacy listing with `Delimiter='/'` (skip `media/` and `.sessions/`) — useful now, until the migration is done.
 - [ ] Metric: p95 latency of queries touching today's data (decides whether hourly compaction is ever needed).
 - [ ] Migration rollout: deploy new ingest + point databridge S3 datasource at `{store_prefix}/logs/` → backlog run with

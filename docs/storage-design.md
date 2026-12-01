@@ -19,7 +19,8 @@
 3. **One store prefix for all event data, in one format (decided 2026-12-01).** Ingest writes each request as a small **Parquet** file into a dated folder under `{store_prefix}/logs/`. A daily compaction job merges each finished day into one Parquet file per owner in the same folder, then moves the small files to trash. So `logs/` always holds every event exactly once: compacted days plus the not-yet-compacted day. databridge can read it with **one datasource and no code change**.
 4. **Migration is the same compaction job,** reading the legacy JSONL backlog from `{key_prefix}/` from the oldest day forward. There's no separate migration script.
 5. **No pointer objects.** New batches are found by listing their dated folder. Compacted files are sorted by `session_id`, and the daily billing totals record which days each session and trace appears in. Legacy `.sessions` pointers are deleted together with their batches.
-6. **S3 is the single source of truth for billing** (decided 2026-12-01). Billing endpoints no longer need ClickHouse. A ClickHouse + S3 hybrid was considered and declined.
+6. **Media moves to `{store_prefix}/media/` (decided 2026-12-01),** so after the migration llogr uses a single prefix and `{key_prefix}/` can be retired.
+7. **S3 is the single source of truth for billing** (decided 2026-12-01). Billing endpoints no longer need ClickHouse. A ClickHouse + S3 hybrid was considered and declined.
 
 ## Layout
 
@@ -27,15 +28,16 @@ Everything lives in the one shared bucket (`lt-tagme` on the load-test environme
 
 ```
 {bucket}/
-  {key_prefix}/                                         legacy prefix (today's layout)
-    {pk}/{session}_{trace}_{type}_{hash}_{ts}_{uuid}.jsonl     legacy batches; drained by the migration run
+  {key_prefix}/                                         legacy prefix (today's layout); empty after the migration
+    {pk}/{session}_{trace}_{type}_{hash}_{ts}_{uuid}.jsonl     legacy batches; compacted by the migration run
     {pk}/.sessions/{session_id}/{uuid}                         legacy pointers; deleted with their batches
-    {pk}/media/{media_id}.meta.json | .bin                     media: stays here, not compacted (see Retention)
+    {pk}/media/{media_id}.meta.json | .bin                     legacy media; copied to {store_prefix}/media/ by the migration
 
   {store_prefix}/                                       default {key_prefix}-store
     logs/2026-12/dt=2026-12-01/{pk}/b-{ts}_{session}_{trace}_{type}_{hash}_{uuid}.parquet
                                                                one per ingest request, until the day is compacted
     logs/2026-12/dt=2026-12-01/{pk}/part-N.parquet             compacted day; sorted by (session_id, start_time)
+    media/{pk}/{media_id}.meta.json | .bin                     media; not compacted, no date folder (see Retention)
     billing/daily/2026-12/dt=2026-12-01.parquet                daily billing totals (see Billing)
     billing/monthly/2026-11.parquet                            closed month's billing totals; never dropped
     _control/2026-12/dt=2026-12-01/_manifest-N.json            exact source keys + counts of part-N
@@ -44,7 +46,7 @@ Everything lives in the one shared bucket (`lt-tagme` on the load-test environme
 ```
 
 - **Days are assigned by ingest time (UTC).** The folder and the `{ts}` in the file name both come from the same `datetime.now()` at write time, not from the event's own timestamp. A late event therefore never lands in a day that's already compacted or a month that's already closed. The event time is a column (`start_time`).
-- **`logs/` holds event Parquet files and nothing else.** A reader that globs `{store_prefix}/logs/**/*.parquet` (databridge) never picks up billing totals, manifests or markers. Batch files start with `b-` and compacted files with `part-`, so llogr can tell them apart by name.
+- **`logs/` holds event Parquet files and nothing else** (media sits next to it in `media/`, not inside). A reader that globs `{store_prefix}/logs/**/*.parquet` (databridge) never picks up billing totals, manifests or markers. Batch files start with `b-` and compacted files with `part-`, so llogr can tell them apart by name.
 - **File names keep today's metadata fields** (session, trace, type, hash, ts, uuid). List filters and session lookup on not-yet-compacted days work from the name alone, without opening files.
 - **`store_prefix` must not start with `{key_prefix}/`:** the legacy code and the migration scan list all of `{key_prefix}/`.
 - **No bucket admin needed:** each month is just a new prefix, and CORS comes from the bucket. Moving to a dedicated bucket later only changes `bucket` + `store_prefix` in config.
@@ -70,7 +72,7 @@ Batch files and compacted files share **one schema**. It's the same set of top-l
 
 1. **Ingest** (`save_batch_to_s3`): build the enriched rows as today, write them as one Parquet file with the schema above, and `put_object` it to `{store_prefix}/logs/YYYY-MM/dt=D/{pk}/b-….parquet`. That's one object per request, as now, and **no pointer object**.
    - Parquet is written with DuckDB (already a dependency): `COPY … TO` a temp file, then `put_object` through the existing aioboto3 client, which keeps the OBS client config. Alternatively add `pyarrow` and write to a memory buffer. Either costs a few ms per request.
-   - Media is unchanged (`{key_prefix}/{pk}/media/…`).
+   - Media is written to `{store_prefix}/media/{pk}/{media_id}.meta.json | .bin`. `_media_key` in `routes/media.py` changes only its prefix; lookups stay direct by `pk` + `media_id`.
 
 2. **Daily compaction** handles each day D whose end is more than a grace period (e.g. 2 h) in the past, oldest first. All the rules behind it are in [Safety](#safety-no-data-loss).
 
@@ -112,7 +114,7 @@ for each day D in range:
 - **Listing is per day folder:** `logs/YYYY-MM/dt=D/` for all owners, or `…/dt=D/{pk}/` for one. A query never lists history it doesn't need, and media and pointers aren't in these folders.
 - **Late batches** for an already-compacted day only show up after the next run compacts them into `part-N+1`, so at most one day of delay in those rare cases.
 
-**Legacy prefix during the migration:** until the backlog is drained, days that still have legacy keys go through the existing code path. Listing `{key_prefix}/{pk}/` should use `Delimiter='/'` so that `media/` and `.sessions/` come back as two `CommonPrefixes` entries instead of thousands of objects (about 1,000 objects/s on OBS). This is worth doing in the current code right away. Old keys with `/` in trace_type sit deeper and are reached only by the migration scan, which lists without a delimiter.
+**Legacy prefix during the migration:** until the backlog is drained and legacy media is copied, days that still have legacy keys go through the existing code path. Listing `{key_prefix}/{pk}/` should use `Delimiter='/'` so that `media/` and `.sessions/` come back as two `CommonPrefixes` entries instead of thousands of objects (about 1,000 objects/s on OBS). This is worth doing in the current code right away. Old keys with `/` in trace_type sit deeper and are reached only by the migration scan, which lists without a delimiter.
 
 ### Freshness
 
@@ -178,11 +180,11 @@ yallmp calls `/billing/summary` for the current month or week **every 300 s** (s
 
 ### Retention
 
-`llogr drop-month YYYY-MM` deletes `logs/YYYY-MM/`, `billing/daily/YYYY-MM/` and `_control/YYYY-MM/`. After compaction that's a few hundred objects, a handful of `DeleteObjects` calls. It keeps `billing/monthly/YYYY-MM.parquet` and also deletes that month's media. **It refuses to run unless `billing/monthly/YYYY-MM.parquet` exists**, so dropping logs never deletes billing history.
+`llogr drop-month YYYY-MM` deletes `logs/YYYY-MM/`, `billing/daily/YYYY-MM/` and `_control/YYYY-MM/`. After compaction that's a few hundred objects, a handful of `DeleteObjects` calls. It keeps `billing/monthly/YYYY-MM.parquet` and also deletes that month's media from `media/`. **It refuses to run unless `billing/monthly/YYYY-MM.parquet` exists**, so dropping logs never deletes billing history.
 
-**Media lives and dies with its month (decided 2026-12-01), but isn't moved.** Media is looked up directly by `{key_prefix}/{pk}/media/{media_id}.meta.json` / `.bin` (`routes/media.py`). The media id is a content hash with no date in it, so moving the files would break that lookup. Instead:
-- Media stays where it is, and compaction never touches it.
-- `drop-month M` lists `{key_prefix}/*/media/` and deletes each `.meta.json` + `.bin` pair whose `.meta.json` `LastModified` falls in month M. That uses LIST data only.
+**Media lives and dies with its month (decided 2026-12-01), but has no month folder.** Media is looked up directly by `{store_prefix}/media/{pk}/{media_id}.meta.json` / `.bin` (`routes/media.py`). The media id is a content hash with no date in it, so putting media into month folders would break that direct lookup. Instead:
+- Media lives flat under `media/{pk}/`, and compaction never touches it.
+- `drop-month M` lists `media/` and deletes each `.meta.json` + `.bin` pair whose `.meta.json` `LastModified` falls in month M. That uses LIST data only.
 - After the drop, media links in that month's events return 404, the same as the dropped logs.
 - **Deduplication caveat (needs a code change before the first `drop-month`):** `POST /api/public/media` deduplicates by content hash for each owner, so a September upload can be referenced by December's events. Fix: on a dedup hit, rewrite `.meta.json` with `lastUsedAt`. That moves its `LastModified` into the current month, so a file lives as long as something within retention still references it.
 
@@ -265,14 +267,20 @@ The only path that deletes content on purpose is `drop-month`, guarded by the bi
 Migration is the compaction job reading the legacy backlog (see Write path), with this rollout:
 
 1. **Deploy the new ingest.** New data goes to `{store_prefix}/logs/`. Point databridge's S3 datasource there.
-2. **Backlog run with `compaction.delete: false`:** legacy JSONL → `part-*` files, daily billing, manifests, `_SUCCESS`. Media stays as is. The `ts` in legacy keys is already ingest time, so historical days are partitioned the same way as new ones. On the cutover day, the source set has both legacy keys and `b-*` files.
+2. **Backlog run with `compaction.delete: false`:** legacy JSONL → `part-*` files, daily billing, manifests, `_SUCCESS`. The `ts` in legacy keys is already ingest time, so historical days are partitioned the same way as new ones. On the cutover day, the source set has both legacy keys and `b-*` files.
 3. **Check the result:**
    - **Row counts** per day and owner, legacy against compacted. They come for free from the manifests.
    - **Billing totals** per month: `billing/daily` against ClickHouse for the months ClickHouse still holds (a one-off check, not a second source).
    - **Billing totals before and after compaction** for the same day must be equal. yallmp only ever raises its counters.
    - **Spot checks:** about 20 random sessions and traces, comparing `raw` byte for byte with the legacy JSONL lines.
 4. **Turn moving on** (`compaction.delete: true`). The trash still keeps originals for `trash_retention_days`.
-5. **Close historical months** (`billing/monthly`). Once the legacy prefix holds only media, remove the legacy read path.
+5. **Copy legacy media** (about 13k pairs / 1.9 GB on `lt-tagme`):
+   - For each `{key_prefix}/{pk}/media/{media_id}.meta.json` + `.bin`: server-side `CopyObject` to `{store_prefix}/media/{pk}/…`. Copying the `.bin` first keeps a pair from ever existing without its blob.
+   - Verify size and ETag, then move the originals to `trash/media/` (same retention as other originals).
+   - `CopyObject` sets a new `LastModified`, which would make every copied file look current to `drop-month`. So the copy keeps the original `LastModified` in the `.meta.json` body (`createdAt` / `lastUsedAt` already hold it). `drop-month` uses `max(LastModified, lastUsedAt)` for copied pairs, which needs one GET per `.meta.json` only for those pairs, or a one-time rewrite of their `.meta.json` with the original time.
+   - Until the copy finishes, media lookups and the dedup check try `{store_prefix}/media/` first, then the legacy path. This fallback is removed with the legacy read path.
+   - About 26k copy requests plus the same number of deletes: cheap at this scale.
+6. **Close historical months** (`billing/monthly`). When `{key_prefix}/` is empty, remove the legacy read path and the media fallback. From then on llogr only uses `store_prefix`.
 
 Watch the OBS request rate during the backlog run. The job should be throttled (a limited number of days per run) and resumable (`_SUCCESS` per day).
 
