@@ -1,4 +1,4 @@
-# llogr storage design: compacted S3 layout, prefix-per-month retention, billing from S3
+# llogr storage design: one Parquet store, daily compaction, prefix-per-month retention, billing from S3
 
 | | |
 |---|---|
@@ -8,64 +8,93 @@
 
 ## Problem
 
-- Every ingest request creates its own object (and, in the old layout, a `.sessions` pointer object too). So the object count grows with traffic.
-- Listing, search and session lookup all need `LIST` calls plus one `GET` per batch.
-- ClickHouse keeps data for only 90 days, so billing for older months is lost. S3 holds the only long-term cost data (`cost`, `input_cost` and `output_cost` are written into every event by `_enrich_event`). It has no retention policy.
+- Every ingest request creates its own object, plus a `.sessions` pointer object. So the object count grows with traffic.
+- Keys have no date in them, so listing, search and session lookup must `LIST` an owner's whole history and then `GET` each batch.
+- ClickHouse keeps data for only 90 days, so billing for older months is lost. S3 holds the only long-term cost data (`_enrich_event` writes `cost`, `input_cost` and `output_cost` into every event), and it has no retention policy.
 
 ## Decisions
 
 1. **Storage is Huawei OBS** (S3-compatible).
 2. **No lifecycle rules.** Retention means dropping a whole month by name. The credentials can't create buckets (verified on OBS 2026-12-01: `CreateBucket` and `ListBuckets` → AccessDenied), so a month is a **key prefix** in the shared bucket, not a bucket of its own. Remove the `expiration_days` lifecycle code.
-3. **Ingest stays exactly as it is now** (current key layout, current bucket). A compaction job merges each finished day into one Parquet file per owner per day, under that month's prefix, and deletes the originals. The object count then depends on owners × days, not on traffic.
-4. **Migration is the same compaction job,** running through the existing backlog from the oldest day forward. There's no separate migration script.
-5. **No pointer objects in compacted data.** The Parquet files (sorted by `session_id`) and the daily billing totals act as the index. The ingest bucket keeps writing `.sessions` pointers for now, and they are deleted together with their batches.
-6. **S3 is the source of truth for billing.** Billing endpoints no longer need ClickHouse.
+3. **One store prefix for all event data, in one format (decided 2026-12-01).** Ingest writes each request as a small **Parquet** file into a dated folder under `{store_prefix}/logs/`. A daily compaction job merges each finished day into one Parquet file per owner in the same folder, then moves the small files to trash. So `logs/` always holds every event exactly once: compacted days plus the not-yet-compacted day. databridge can read it with **one datasource and no code change**.
+4. **Migration is the same compaction job,** reading the legacy JSONL backlog from `{key_prefix}/` from the oldest day forward. There's no separate migration script.
+5. **No pointer objects.** New batches are found by listing their dated folder. Compacted files are sorted by `session_id`, and the daily billing totals record which days each session and trace appears in. Legacy `.sessions` pointers are deleted together with their batches.
+6. **S3 is the single source of truth for billing** (decided 2026-12-01). Billing endpoints no longer need ClickHouse. A ClickHouse + S3 hybrid was considered and declined.
 
 ## Layout
 
-Everything lives in the one shared bucket (`lt-tagme` on the load-test environment). There are two sibling prefixes, so listing the ingest data never walks over compacted data and the other way round:
+Everything lives in the one shared bucket (`lt-tagme` on the load-test environment):
 
 ```
 {bucket}/
-  {key_prefix}/                                   ingest (current layout, unchanged; drained by compaction)
-    {pk}/{session}_{trace}_{type}_{hash}_{ts}_{uuid}.jsonl   one object per ingest request; ts = ingest time
-    {pk}/.sessions/{session_id}/{uuid}                       session pointer (transient)
-    {pk}/media/**                                            media (not compacted)
+  {key_prefix}/                                         legacy prefix (today's layout)
+    {pk}/{session}_{trace}_{type}_{hash}_{ts}_{uuid}.jsonl     legacy batches; drained by the migration run
+    {pk}/.sessions/{session_id}/{uuid}                         legacy pointers; deleted with their batches
+    {pk}/media/{media_id}.meta.json | .bin                     media: stays here, not compacted (see Retention)
 
-  {archive_prefix}/                               compacted; default {key_prefix}-archive
-    2026-12/logs/dt=2026-12-01/{pk}/part-N.parquet           sorted by (session_id, start_time); N=0, later leftovers 1, 2…
-    2026-12/logs/dt=2026-12-01/_manifest-N.json              exact source keys + counts of part-N (drives deletion)
-    2026-12/logs/dt=2026-12-01/_billing.parquet              daily billing totals (see below)
-    2026-12/logs/dt=2026-12-01/_SUCCESS                      written last; marks the day as compacted
-    billing/2026-11.parquet                                  billing totals for a closed month; never dropped
+  {store_prefix}/                                       default {key_prefix}-store
+    logs/2026-12/dt=2026-12-01/{pk}/b-{ts}_{session}_{trace}_{type}_{hash}_{uuid}.parquet
+                                                               one per ingest request, until the day is compacted
+    logs/2026-12/dt=2026-12-01/{pk}/part-N.parquet             compacted day; sorted by (session_id, start_time)
+    billing/daily/2026-12/dt=2026-12-01.parquet                daily billing totals (see Billing)
+    billing/monthly/2026-11.parquet                            closed month's billing totals; never dropped
+    _control/2026-12/dt=2026-12-01/_manifest-N.json            exact source keys + counts of part-N
+    _control/2026-12/dt=2026-12-01/_SUCCESS                    written last; marks the day as compacted
+    trash/dt=2026-12-01/{original key}                         compacted originals, purged after trash_retention_days
 ```
 
-- **Days are assigned by ingest time,** the `ts` in the key, which `save_batch_to_s3` sets from `datetime.now()`. They are not assigned by the event's own timestamp. That way a late event never lands in a day that has already been compacted or a month that has already been closed. The event timestamp is still stored as a column (`start_time`).
-- **`archive_prefix` must not start with `{key_prefix}/`:** super-admin listing and the compaction scan both list all of `{key_prefix}/`.
-- **No bucket admin needed:** each month is just a new prefix, so nothing has to be created ahead of time and CORS is inherited from the bucket.
-- Pointing the data at a dedicated bucket later (if the platform team grants one) only changes `bucket` + `archive_prefix` in config.
+- **Days are assigned by ingest time (UTC).** The folder and the `{ts}` in the file name both come from the same `datetime.now()` at write time, not from the event's own timestamp. A late event therefore never lands in a day that's already compacted or a month that's already closed. The event time is a column (`start_time`).
+- **`logs/` holds event Parquet files and nothing else.** A reader that globs `{store_prefix}/logs/**/*.parquet` (databridge) never picks up billing totals, manifests or markers. Batch files start with `b-` and compacted files with `part-`, so llogr can tell them apart by name.
+- **File names keep today's metadata fields** (session, trace, type, hash, ts, uuid). List filters and session lookup on not-yet-compacted days work from the name alone, without opening files.
+- **`store_prefix` must not start with `{key_prefix}/`:** the legacy code and the migration scan list all of `{key_prefix}/`.
+- **No bucket admin needed:** each month is just a new prefix, and CORS comes from the bucket. Moving to a dedicated bucket later only changes `bucket` + `store_prefix` in config.
+
+## Parquet columns
+
+Batch files and compacted files share **one schema**. It's the same set of top-level fields as today's JSONL lines (the output of `_enrich_event`), with fixed types, plus `raw`:
+
+| column | type | why |
+|---|---|---|
+| id-like (`id`, `session_id`, `trace_id`, `project_id`, `parent_span_id`, `input_hash`, `prompt_hash`, …) | `VARCHAR` | No type guessing; DuckDB infers `UUID` for some legacy JSONL |
+| `timestamp`, `start_time`, `end_time` | `TIMESTAMP` | databridge filters on `timestamp` by default |
+| `type`, `name`, `model`, `provider`, `finish_reason`, `retrieval_query` | `VARCHAR` | |
+| `body`, `metadata` | `JSON` | Keeps nested paths like `body.input` working for existing queries and export mappings |
+| cost columns / token, duration and count columns | `DOUBLE` / `BIGINT` | as computed by `_enrich_event` |
+| **`raw`** | `VARCHAR` | The event exactly as `_enrich_event` would have written it as a JSONL line, so it can be reproduced byte for byte (see Safety) |
+
+- The schema is defined once in code. Ingest, compaction and the legacy-JSONL reader all use it.
+- A new field means a new column. Older files are read with `union_by_name`, so it shows up as `NULL` in them.
+- Full-text search (`search.py`, today `to_json(body) ILIKE`) runs over `raw` (or `body`) the same way.
 
 ## Write path
 
-1. **Ingest:** no change.
-2. **Daily compaction** handles each day D whose end is more than a grace period (e.g. 2 h) in the past. It starts from the oldest such day under the ingest prefix. Day D has two phases, **compact** and **delete**, which run at different times. All the rules behind them are in [Safety](#safety-no-data-loss).
+1. **Ingest** (`save_batch_to_s3`): build the enriched rows as today, write them as one Parquet file with the schema above, and `put_object` it to `{store_prefix}/logs/YYYY-MM/dt=D/{pk}/b-….parquet`. That's one object per request, as now, and **no pointer object**.
+   - Parquet is written with DuckDB (already a dependency): `COPY … TO` a temp file, then `put_object` through the existing aioboto3 client, which keeps the OBS client config. Alternatively add `pyarrow` and write to a memory buffer. Either costs a few ms per request.
+   - Media is unchanged (`{key_prefix}/{pk}/media/…`).
 
-   **Compact** (D has no `_SUCCESS`, or has leftovers; see step 4):
-   1. List the ingest prefix and take batch objects whose key `ts` falls in day D and that aren't in any existing manifest for D. This list is the run's **source set**.
-   2. Read the source set with explicit column types and no `ignore_errors`. A file that fails to parse is dropped from the source set and reported; it stays where it is.
-   3. Write `{archive_prefix}/YYYY-MM/logs/dt=D/{pk}/part-N.parquet`, where N is the next free number for D (0 on the first run). Sort by `(session_id, start_time)` and aim for row groups of about 64–128 MB. Each row keeps the original event JSON in a `raw` column.
-   4. **Verify:** read the Parquet footers back and check that the row count per owner equals the number of events read.
-   5. Write `{archive_prefix}/YYYY-MM/logs/dt=D/_billing.parquet`. It's rebuilt from all `part-*` files of D, which is cheap because it reads only the cost columns.
-   6. Write `{archive_prefix}/YYYY-MM/logs/dt=D/_manifest-N.json`: the exact source keys with sizes, plus event counts per owner.
-   7. Write `{archive_prefix}/YYYY-MM/logs/dt=D/_SUCCESS` (on the first run only).
+2. **Daily compaction** handles each day D whose end is more than a grace period (e.g. 2 h) in the past, oldest first. All the rules behind it are in [Safety](#safety-no-data-loss).
 
-   **Delete** (runs only once D's `_SUCCESS` is older than `delete_after_days`, e.g. 7):
-   - Delete exactly the keys listed in D's manifests, and their `.sessions` pointers. Nothing else, and never by prefix or by day.
-   - Deletion can be switched off (`compaction.delete: false`) for the migration dry run.
+   **Compact** (D has no `_SUCCESS`, or has leftovers):
+   1. List `logs/YYYY-MM/dt=D/` and take the `b-*` files that aren't in any manifest for D. During the migration, also take legacy JSONL keys under `{key_prefix}/` whose `ts` falls in D. Together these are the run's **source set**.
+   2. Read the source set: Parquet with `union_by_name`, legacy JSONL with the explicit schema (no `ignore_errors`; parse keys from the right, which handles `/` in trace_type). A file that fails to read is dropped from the source set and reported; it stays where it is.
+   3. Write `logs/YYYY-MM/dt=D/{pk}/part-N.parquet`, where N is the next free number for D (0 on the first run). Sort by `(session_id, start_time)` and aim for row groups of about 64–128 MB.
+   4. **Verify:** read the new footers back and check that the row count per owner equals the number of rows read.
+   5. Write `billing/daily/YYYY-MM/dt=D.parquet`, rebuilt from all `part-*` files of D. It reads only the cost columns.
+   6. Write `_control/YYYY-MM/dt=D/_manifest-N.json`: the exact source keys with sizes, plus row counts per owner.
+   7. Write `_control/YYYY-MM/dt=D/_SUCCESS` (on the first run only).
 
-   One loop covers both the one-off backlog run and the daily schedule ("compact every finished day still under the ingest prefix, then delete what is old enough"). On the first run it works through the historical backlog. After that it handles one day per run.
+   **Move to trash** (right after `_SUCCESS`, in the same run):
+   - For each key in D's manifests: server-side `CopyObject` to `trash/dt=D/{original key}`, then delete the original (and, for legacy keys, its `.sessions` pointers).
+   - Only manifest keys are touched; nothing is removed by prefix, by day or by re-listing.
+   - A key that's already gone but present in trash is skipped, so the move can be retried after a crash.
+   - The move is what keeps each event in `logs/` exactly once. Until it finishes, batch files and the compacted part sit side by side (see [databridge](#databridge)).
+   - Moving can be switched off (`compaction.delete: false`) for the migration dry run.
 
-3. **Later (optional): buffering at ingest** to cut the number of ingest objects. A buffered batch mixes sessions, so it needs a new key format under the ingest prefix. Compaction will then learn to parse both formats.
+   **Purge trash** (when `trash/dt=D/` is older than `trash_retention_days`, e.g. 7): delete everything under `trash/dt=D/`.
+
+   One loop covers both the one-off backlog run and the daily schedule ("compact every finished day that still has batch files or legacy keys, move its originals to trash, purge old trash").
+
+3. **Later (optional): buffering at ingest** (write one `b-*` file per N seconds or N MB instead of per request) to cut ingest objects. Batch files already carry their metadata as columns, so only the file name changes: it would no longer hold a single session.
 
 ## Read path
 
@@ -73,22 +102,37 @@ Each day is read from exactly one place:
 
 ```
 for each day D in range:
-    {archive_prefix}/YYYY-MM/logs/dt=D/_SUCCESS exists → all part-*.parquet of D
-    otherwise                                          → ingest prefix (current code path, filter by key ts)
+    _control/YYYY-MM/dt=D/_SUCCESS exists → logs/YYYY-MM/dt=D/**/part-*.parquet
+    otherwise                            → logs/YYYY-MM/dt=D/**/b-*.parquet
+                                            (+ legacy {key_prefix}/ keys with ts in D, until the migration is done)
 ```
 
-This means a day caught mid-compaction is never read twice, so no event comes back twice. Originals that are already compacted but not yet deleted (the `delete_after_days` lag) are ignored by readers. Late batches for a compacted day only show up after the next run moves them into `part-N`, so expect at most one day of delay for those rare cases. DuckDB answers the whole range in one query: `read_parquet([...compacted days]) UNION ALL read_json([...ingest keys])`. A range that crosses months reads from more than one month prefix.
+- **No double counting in llogr:** a compacted day reads only `part-*`, an uncompacted day only `b-*`, even while both briefly exist during compaction.
+- **One query, one format:** DuckDB reads the whole range with a single `read_parquet([...], union_by_name=true)`. A range that crosses months reads more than one month folder.
+- **Listing is per day folder:** `logs/YYYY-MM/dt=D/` for all owners, or `…/dt=D/{pk}/` for one. A query never lists history it doesn't need, and media and pointers aren't in these folders.
+- **Late batches** for an already-compacted day only show up after the next run compacts them into `part-N+1`, so at most one day of delay in those rare cases.
 
-While the backlog is being migrated, reads of not-yet-compacted history still go through the existing code. Once the backlog is drained, the ingest prefix holds only about the last day of data, so listing its whole contents is cheap.
+**Legacy prefix during the migration:** until the backlog is drained, days that still have legacy keys go through the existing code path. Listing `{key_prefix}/{pk}/` should use `Delimiter='/'` so that `media/` and `.sessions/` come back as two `CommonPrefixes` entries instead of thousands of objects (about 1,000 objects/s on OBS). This is worth doing in the current code right away. Old keys with `/` in trace_type sit deeper and are reached only by the migration scan, which lists without a delimiter.
 
-**Session lookup:**
-- **Compacted days:** read the `_billing.parquet` files for the window to find which days the session appears in. Then fetch only the matching row groups of those days' Parquet files, about 20 range GETs per week.
-- **Days not yet compacted:** use the existing `.sessions` pointers.
+### Freshness
+
+**Results are always current:** today's batch files are in `logs/` the moment ingest writes them. Compaction frequency only decides how many small files a query over recent days opens:
+
+| Window not yet compacted (daily run + 2 h grace) | `lt-tagme` average day | `lt-tagme` peak day (2026-10-15) |
+|---|---|---|
+| up to about 26 h | ~220 files: 1 LIST + ~220 GETs, under 1 s | ~2,800 files / ~300 MB: 3 LISTs + ~2,800 GETs, a few seconds (Parquet lets filters read fewer bytes) |
+
+**Decision: daily compaction.** Hourly compaction with a nightly merge would shrink the window to about 2 h. But it creates 24 parts per owner per day, and the nightly merge would have to replace them. That conflicts with the "never rewrite an existing part" rule and needs a versioned swap. It isn't worth it at current volume. Measure p95 latency of queries touching today's data, and revisit only if it hurts. The layout already allows several `part-N` files per day.
+
+### Session lookup
+
+- **Compacted days:** read the `billing/daily` files for the window to find which days the session appears in. Then fetch only the matching row groups of those days' `part-*` files, about 20 range GETs per week.
+- **Uncompacted days:** list the day folder and match the session in the `b-*` file names.
 - **Empty or `none` session ids are refused.**
 
-## Billing (S3 as source of truth)
+## Billing (S3 as single source of truth)
 
-### Daily totals: `logs/dt=D/_billing.parquet`
+### Daily totals: `billing/daily/YYYY-MM/dt=D.parquet`
 
 The finest level of detail kept is one row per day, owner, session, **trace**, model and provider. Trace is included because most measured traffic has no session (see Measured):
 
@@ -102,64 +146,145 @@ The finest level of detail kept is one row per day, owner, session, **trace**, m
 | `requests` | number of generation events |
 | `input_tokens`, `output_tokens`, `total_tokens` | |
 | `input_cost`, `output_cost`, `cost` | USD |
-| `first_ts`, `last_ts` | first and last event time for this session in this group |
+| `first_ts`, `last_ts` | first and last event time in this group |
 
 Size: one row per trace per model per day. On `lt-tagme` that's at most about 3k rows/day and about 100k rows/month, a few MB as Parquet.
 
-### Month close: `{archive_prefix}/billing/YYYY-MM.parquet`
+### Month close: `billing/monthly/YYYY-MM.parquet`
 
-Once every day of month M has `_SUCCESS`, a close job joins that month's daily totals into one file under the permanent `billing/` prefix. The file has the same columns and the same level of detail. It is written once and never changed.
+Once every day of month M has `_SUCCESS`, a close job joins that month's daily totals into one file under the permanent `billing/monthly/` prefix. The file has the same columns and the same level of detail. It is written once and never changed.
 
 ### Endpoints
 
 `/api/public/billing/summary` and `/billing/export` use DuckDB:
 
-- **Closed months:** read `{archive_prefix}/billing/YYYY-MM.parquet`.
-- **The current month:** read `{archive_prefix}/YYYY-MM/logs/dt=*/_billing.parquet` for compacted days. For days not compacted yet, add up the cost columns from the ingest prefix (at most about a day of data once the backlog is drained).
-- Totals per org and per user are a `GROUP BY` over these rows. Role scoping stays the same as now (filter on a `project_id` prefix).
-- No dependency on ClickHouse. ClickHouse is still optional for dashboards and search.
+- **Closed months:** `billing/monthly/YYYY-MM.parquet`.
+- **The current month:** `billing/daily/YYYY-MM/dt=*.parquet` for compacted days. Uncompacted days come from **incremental totals** (below).
+- **Partial days** (a `start`/`end` that isn't midnight-aligned): sum the cost columns of `logs/` Parquet filtered on `timestamp`, which reads only a few columns.
+- Totals per org and per user are a `GROUP BY` over these rows. Role scoping stays as now (filter on a `project_id` prefix).
+- No dependency on ClickHouse (today the endpoints return 503 without it). Answering open periods from ClickHouse was considered and **declined**: two sources could disagree, and yallmp's raise-only sync would keep the higher of the two.
+
+### Incremental totals for uncompacted days
+
+yallmp calls `/billing/summary` for the current month or week **every 300 s** (see Consumers). Re-reading today's batch files on every call would mean up to ~2,800 files every 5 minutes on a peak day. Batch files never change, so totals are cached per file:
+
+- Each llogr replica keeps an in-memory map from batch key to per-`project_id` sums (cost, tokens, requests) and the key's ingest `ts`.
+- On each billing call:
+  1. List the uncompacted day folders (`logs/YYYY-MM/dt=D/`, usually one or two LIST calls).
+  2. **Read only files not yet in the cache.** That's a few per 5 minutes, and only the cost columns via range GETs.
+  3. Evict keys that are no longer listed.
+- **Then** read the `_control` markers for the window. A day with `_SUCCESS` uses `billing/daily`, and its cached batch keys are ignored. Listing before checking markers means a compaction finishing mid-request can't make a day disappear: it's either still listed or already marked.
+- After a restart the cache is rebuilt by reading the uncompacted window once (about one day).
 
 ### Retention
 
-`llogr drop-month YYYY-MM` deletes everything under `{archive_prefix}/YYYY-MM/`, which is a few hundred objects after compaction: a handful of `DeleteObjects` calls. It also deletes that month's media.
+`llogr drop-month YYYY-MM` deletes `logs/YYYY-MM/`, `billing/daily/YYYY-MM/` and `_control/YYYY-MM/`. After compaction that's a few hundred objects, a handful of `DeleteObjects` calls. It keeps `billing/monthly/YYYY-MM.parquet` and also deletes that month's media. **It refuses to run unless `billing/monthly/YYYY-MM.parquet` exists**, so dropping logs never deletes billing history.
 
-**Media lives and dies with its month (decided 2026-12-01), but isn't moved.** Media is looked up directly by `{key_prefix}/{pk}/media/{media_id}.meta.json` / `.bin` (`routes/media.py`). The media id carries no date, so moving the files into the month prefix would break that lookup. Instead:
+**Media lives and dies with its month (decided 2026-12-01), but isn't moved.** Media is looked up directly by `{key_prefix}/{pk}/media/{media_id}.meta.json` / `.bin` (`routes/media.py`). The media id is a content hash with no date in it, so moving the files would break that lookup. Instead:
 - Media stays where it is, and compaction never touches it.
-- `drop-month M` lists `{key_prefix}/*/media/` and deletes each `.meta.json` + `.bin` pair whose `.meta.json` `LastModified` falls in month M. That uses LIST data only, with no GETs.
+- `drop-month M` lists `{key_prefix}/*/media/` and deletes each `.meta.json` + `.bin` pair whose `.meta.json` `LastModified` falls in month M. That uses LIST data only.
 - After the drop, media links in that month's events return 404, the same as the dropped logs.
-- **Deduplication caveat (needs a code change before the first `drop-month`):** `POST /api/public/media` deduplicates by content hash for each owner. If the blob already exists, no new upload happens, so an image uploaded in September can be referenced by December's events. Dropping September by `LastModified` would break December's links. Fix: on a dedup hit, rewrite `.meta.json` with `lastUsedAt` (one small PUT). That moves its `LastModified` into the current month, so a media file lives as long as something within retention still references it.
+- **Deduplication caveat (needs a code change before the first `drop-month`):** `POST /api/public/media` deduplicates by content hash for each owner, so a September upload can be referenced by December's events. Fix: on a dedup hit, rewrite `.meta.json` with `lastUsedAt`. That moves its `LastModified` into the current month, so a file lives as long as something within retention still references it.
 
 **Why media isn't compacted:**
-- Media files are binary blobs (images, audio, files) that clients upload **directly** via a presigned PUT and download **directly** via a presigned GET by `media_id`.
-- Packing them into daily archives would break both: llogr would have to proxy or range-serve every download, and needs a `media_id` → day index, because the id is a content hash with no date in it.
-- Blobs gain nothing from Parquet (no columns to prune, and they're already compressed).
-- The count is bounded anyway: about 120 objects/day (`.meta.json` + `.bin`), so about 3.5k per month, all removed by `drop-month`.
-- If that ever matters, the cheap step is folding `.meta.json` into the `.bin` object's user metadata, which halves the media objects without changing how media is accessed. **It refuses to run unless `{archive_prefix}/billing/YYYY-MM.parquet` exists.** So dropping logs never deletes billing history.
+- Clients upload media **directly** via a presigned PUT and download it **directly** via a presigned GET by `media_id`. Packing files into archives would break both, and would need a `media_id` → day index.
+- Blobs gain nothing from Parquet: there are no columns to prune, and they're already compressed.
+- The count is bounded: about 120 objects/day, so about 3.5k per month, all removed by `drop-month`. If needed, folding `.meta.json` into the `.bin` object's user metadata halves it without changing access.
 
 ## Session download (drill-down from billing)
 
-Going from a bill to the sessions behind it:
-
 1. **Billing summary** shows totals by org and user.
-2. **User breakdown** comes from the same billing totals at full detail: one line per session (traces grouped), plus one line per trace for sessionless traffic, with model, tokens and cost. This is cheap and works for any month, including dropped ones.
-3. **Session / trace download:** `GET /api/public/sessions/{session_id}/export?period=YYYY-MM`, or `/traces/{trace_id}/export` for sessionless traffic (both scoped like billing), works like this:
-   - Take the session's days and owner from the billing totals. That gives an exact list of days, so there's no lookback guesswork.
-   - Read the matching row groups from `{archive_prefix}/YYYY-MM/logs/dt=D/{pk}/part-*.parquet`. Read the ingest prefix (via `.sessions` pointers) for days not yet compacted.
-   - Return the events (with prompts, completions and cost per generation) as JSONL, or as CSV with one row per generation.
+2. **User breakdown** comes from the same billing totals at full detail: one line per session (traces grouped), plus one line per trace for sessionless traffic, with model, tokens and cost. This works for any month, including dropped ones.
+3. **Session / trace download:** `GET /api/public/export?session_id=…` (or `trace_id=…` for sessionless traffic), scoped like billing (see [Log download API](#log-download-api-export-logs-logslist-logsurls)):
+   - Take the days and owner from the billing totals; the UI passes them as `start`/`end`. That gives an exact list of days, with no lookback guesswork.
+   - Read the matching row groups from `part-*` files, or `b-*` files for uncompacted days.
+   - Return the events (prompts, completions, cost per generation) as JSONL (from `raw`), or with `format=csv` one row per generation.
 
-**Limit:** step 3 needs the month's prefix to still exist. After `drop-month`, the cost lines for each session (step 2) are still there, but the content of prompts and completions is gone. How long months are kept decides how far back full session download works.
+**Limit:** step 3 needs the month to still exist. After `drop-month`, the cost lines (step 2) remain, but the content of prompts and completions is gone.
 
-Sessionless events are drilled into by `trace_id` instead (step 3, trace download). Parquet files are sorted by `(session_id, start_time)`; a trace lookup still prunes row groups by `start_time` using the billing row's `first_ts`/`last_ts`, but not by id. If trace downloads get slow, sort sessionless rows by `trace_id` within the file.
+Trace lookups in `part-*` prune row groups by `start_time` using the billing row's `first_ts`/`last_ts`, but not by id (files are sorted by session). If trace downloads get slow, sort sessionless rows by `trace_id` within the file.
 
-## Object count and request cost (example: 200k requests/day, 50 owners, 2 replicas)
+## Consumers
 
-| | Objects (90 days) | Requests per day |
+### databridge
+
+| datasource | reads | affected? |
 |---|---|---|
-| Old layout | ~36M | ~400k PUT |
-| This design, ingest unchanged | ~4.5k Parquet + 90 `_billing` + ≤~400k in ingest prefix (1 day) | ~400k PUT at ingest + ~400k GET/DELETE by compaction |
-| + buffering at ingest (later) | ~4.5k Parquet + 90 `_billing` + ≤~6k in ingest prefix | ~6k PUT + ~6k GET + ~6k DELETE |
+| ClickHouse / Trino | `llogr_events` | No |
+| Langfuse-type pointed at llogr | `GET /api/public/traces` (ClickHouse-backed, `routes/sessions.py:79`) | No |
+| **S3** | the bucket **directly**: lists a sample of `{key_prefix}/`, then `read_parquet` / `read_json_auto` over `s3://{bucket}/{prefix}**/*.{fmt}` (`databridge/src/databridge/adapters.py:699`) | **Config only** |
 
-## Measured: `lt-tagme` bucket, prefix `tagme-lt-ailogs/` (2026-12-01, `storage_probe.py count`)
+- **One datasource:** set `key_prefix: {store_prefix}/logs/`. Format detection finds `.parquet` (the only format there), and the glob sees today's batch files and compacted days, with the same columns as before. **No databridge code change.**
+- **Every event appears exactly once** under `logs/`, except during the short window in each day's compaction between writing `part-N` and finishing the move of its batch files to trash (seconds; once a day). In that window a databridge query can see that day twice. **Accepted (decided 2026-12-01): a duplicate is better than a gap.** Duplicates can be removed later by the event `id` column; no staging step.
+- **Cutover:** point the datasource at `{store_prefix}/logs/` when the new ingest is deployed. New data shows up there immediately. Legacy history shows up as the migration run compacts it (oldest first). Until then, the old datasource on `{key_prefix}/` can stay alongside.
+
+### yallmp
+
+`app/services/billing_sync.py` calls `GET /api/public/billing/summary?start=…&end=…` every `billing_sync_interval` (300 s) as `SUPER_ADMIN`, paging 500 users. It covers the current month, or the current week for weekly tiers, and writes the results into Redis budget counters with a **raise-only** Lua script.
+- **Contract unchanged:** same parameters, same response shape (`groups`, `users`, `has_more`, `*_spent`, `request_count`), header-based roles. No change needed in yallmp.
+- **Load:** handled by incremental totals.
+- **No double counting:** each day is read from exactly one place (`_SUCCESS` routing). A double count would stick until the period resets, because the sync never lowers a counter. That's covered by the before/after compaction test in the migration rollout.
+- **Weekly periods** can cross a month boundary; per-day routing handles that.
+
+### Log download API (`/export`, `/logs`, `/logs/list`, `/logs/urls`)
+
+Today `GET /api/public/logs`, `GET /api/public/logs/list` and `POST /api/public/logs/urls` hand out **presigned URLs to individual JSONL batch objects**. `GET /api/public/export` streams JSONL from ClickHouse. With Parquet storage a presigned URL can't serve JSONL: the stored object is Parquet, and for compacted days it covers a whole owner-day, not the requested batch or filter.
+
+**Decision (2026-12-01): llogr streams JSONL itself, from `raw`, through one endpoint.** No production calls to the presigned endpoints were found. The only callers are llogr's own browser UI (`templates/browser.html`) and the load tests (`load-tests/test_llogr.py`).
+
+- **`GET /api/public/export`** becomes the single JSONL download. It reads the S3 store, not ClickHouse (single source of truth).
+  - Parameters: `start`, `end` (required), and optional `session_id`, `trace_id`, `trace_type`, `input_hash`, `type`.
+  - It reads with the same per-day routing as everything else (`part-*` for compacted days, `b-*` otherwise) and streams `SELECT raw … ORDER BY timestamp`, one line per event.
+  - No conversion logic: `raw` is the JSONL line exactly as `_enrich_event` would have written it.
+  - Scoping is as today (header-based roles: own group, org admin, super admin with `superadmin_access`).
+  - Optional `format=csv` gives one row per generation, for billing drill-down.
+- **Session / trace download** (billing drill-down) is this endpoint with `session_id` or `trace_id`, with the day range taken from the billing totals. There are no separate `/sessions/{id}/export` and `/traces/{id}/export` routes.
+- **`/logs/list`** stays as a metadata listing: file name fields (ts, session, trace, type, hash) for uncompacted days, and per-session/trace rows from `billing/daily` for compacted days. No content, no URLs.
+- **`/logs` and `/logs/urls`** return `410 Gone`, with a body pointing to `/export`, for one release. Then they're removed.
+- **Behaviour change:** a presigned URL worked for an hour without auth headers; `/export` needs the caller's auth. If a link that works without auth is needed later, llogr can issue short-lived signed tokens for `/export`.
+- **Load:** data flows through llogr instead of directly from OBS. That's fine at current volume (≤ ~300 MB/day); Parquet row-group pruning keeps filtered exports small.
+- **Internal callers:** `browser.html` moves to `/export` and `/logs/list`; load tests are updated.
+
+## Safety: no data loss
+
+The only path that deletes content on purpose is `drop-month`, guarded by the billing file. Compaction must never lose an event:
+
+| # | Failure mode | Rule |
+|---|---|---|
+| 1 | Crash after deleting, before the compacted file is durable | Strict order: write `part-N` → **verify** (footer row counts = rows read) → daily billing → `_manifest-N.json` → `_SUCCESS` → move originals to trash. |
+| 2 | A re-run after a partial move rebuilds `part-0` from what's left and overwrites good data | **Never rewrite an existing `part-N`.** Re-runs only add new parts from keys not in any manifest. The move works from manifests, not from what's currently listed. |
+| 3 | Removing objects compaction never read (a late write, clock skew between replicas) | Move to trash **only the keys in a manifest**. Never remove anything from `logs/` or `{key_prefix}/` by prefix, by day or by re-listing. (Purging `trash/dt=D/` by prefix is fine: it only ever holds moved manifest keys.) |
+| 4 | Late batches for a compacted day become invisible (readers take only `part-*` once `_SUCCESS` exists) | The next run picks them up as leftovers, writes `part-N+1` plus `_manifest-N+1.json`, and rebuilds D's daily billing file. |
+| 5 | Unreadable data is silently dropped | No `ignore_errors`. A file that fails to read stays in place, is left out of the manifest (so it's never moved), and is reported in a metric and a log line. Keys that don't match a known layout are never touched. |
+| 6 | Type guessing loses fields or precision (UUID typing, floats, new body fields) | One fixed schema with `VARCHAR` ids. Every row keeps the original event in **`raw`**, so it can always be reproduced. |
+| 7 | Two compaction runs at once | k8s CronJob with `concurrencyPolicy: Forbid` (one runner). As a backup, a `_control/_LOCK` object with run id and start time; a stale lock older than the job timeout may be taken over. |
+| 8 | A bug in compaction itself | **Trash with retention:** originals stay in `trash/dt=D/` for `trash_retention_days` (e.g. 7). That's a window to fix the bug, delete the bad `part-*` files, move the originals back and re-compact. |
+
+## Migration
+
+Migration is the compaction job reading the legacy backlog (see Write path), with this rollout:
+
+1. **Deploy the new ingest.** New data goes to `{store_prefix}/logs/`. Point databridge's S3 datasource there.
+2. **Backlog run with `compaction.delete: false`:** legacy JSONL → `part-*` files, daily billing, manifests, `_SUCCESS`. Media stays as is. The `ts` in legacy keys is already ingest time, so historical days are partitioned the same way as new ones. On the cutover day, the source set has both legacy keys and `b-*` files.
+3. **Check the result:**
+   - **Row counts** per day and owner, legacy against compacted. They come for free from the manifests.
+   - **Billing totals** per month: `billing/daily` against ClickHouse for the months ClickHouse still holds (a one-off check, not a second source).
+   - **Billing totals before and after compaction** for the same day must be equal. yallmp only ever raises its counters.
+   - **Spot checks:** about 20 random sessions and traces, comparing `raw` byte for byte with the legacy JSONL lines.
+4. **Turn moving on** (`compaction.delete: true`). The trash still keeps originals for `trash_retention_days`.
+5. **Close historical months** (`billing/monthly`). Once the legacy prefix holds only media, remove the legacy read path.
+
+Watch the OBS request rate during the backlog run. The job should be throttled (a limited number of days per run) and resumable (`_SUCCESS` per day).
+
+## Object count and request cost
+
+| | Objects kept | Requests per day |
+|---|---|---|
+| Today (legacy) | batch + pointer per request, forever | 2 PUT per request |
+| This design | owners × days `part-*` + 1 daily billing + 1 `_SUCCESS` per day, plus ≤ ~1 day of `b-*` files | 1 PUT per request at ingest; compaction: 1 GET + 1 COPY + 1 DELETE per batch file, once |
+| + buffering at ingest (later) | same, with fewer `b-*` files | 1 PUT per buffer flush |
+
+## Measured: `lt-tagme` bucket, prefix `tagme-lt-ailogs/` (2026-12-01, `storage_probe.py`)
 
 | | objects | size |
 |---|---|---|
@@ -170,58 +295,17 @@ Sessionless events are drilled into by `trace_id` instead (step 3, trace downloa
 | **total** | **70,066** | **~7.4 GB** |
 
 - The data covers 108 days with data (2026-03-29 … 2026-10-29) and 11 owners, spread over 8 months. Ingest averages about 220 batches/day; the busiest days had about 2,800 batches and about 370 MB.
-- **After compaction:** about 380 log objects (164 Parquet + 108 `_billing` + 108 `_SUCCESS`), down from about 44k batch+pointer objects. The largest daily Parquet file per owner would hold a few hundred MB of JSON before compression.
-- **Listing is slow:** listing 70k objects took **66 s**, about 1,000 objects per second, which works out to one ~1 s page per 1,000 keys. Every current list/search request lists the whole prefix of an owner or org, so latency grows with history. At this scale that hurts more than the object count does.
-- **Media (26k objects) is now the largest group,** and it isn't compacted. It needs its own retention decision (see open questions).
-- **Keys with `/` in trace_type (pre-existing bug).** Model names such as `openai/gpt-4o` are used as the trace type. `sanitize_trace_type` replaces only `_`, so the `/` adds extra path segments to the key. `parse_key_meta` then fails on these keys, so the service's list, search and presign endpoints silently skip them: **8,683 batches / 2.2 GB are invisible today.** Compaction must parse these keys from the right (`storage_probe.parse_batch_key` shows how). Ingest should also replace `/`.
-- **Most batches have no session, and that's real, not a key artifact.** `duckdb --sessions 200` found **no `fb-*` batches at all**, so Langfuse-protocol clients always send `X-Session-Id`. The sessionless batches are `none`. They come from OTEL ingest (`routes/otel.py`: header default `none`), where the spans carried no `session.id`, ADK `session_id` or `gen_ai.conversation.id` attribute. `processing.ingest` then stamps `none` into the body too. So bodies don't hold a hidden session: **billing drill-down must support `trace_id`** for this traffic. The long-term fix is on the client side (OTEL agents setting `session.id`).
-
-## Safety: no data loss
-
-The only path that deletes content on purpose is `drop-month`, guarded by the billing file. Compaction must never lose an event. These rules make that hold; each one closes a specific failure mode.
-
-| # | Failure mode | Rule |
-|---|---|---|
-| 1 | Crash after deleting, before the Parquet file is durable | Strict order: write Parquet → **verify** (footer row counts = events read) → `_billing` → `_manifest-N.json` → `_SUCCESS`. Deletion is a separate, later phase. |
-| 2 | A re-run after a partial delete rebuilds `part-0` from what's left and overwrites good data | **Never rewrite an existing `part-N`.** Re-runs only add new parts, built from keys not in any manifest. The delete phase works from manifests, not from what's currently listed. |
-| 3 | Deleting objects compaction never read (a late write, clock skew between replicas) | Delete **only the keys in a manifest**. Never delete by prefix, by day or by re-listing. |
-| 4 | Late batches for a compacted day become invisible (readers skip the ingest prefix once `_SUCCESS` exists) | The next run picks them up as leftovers, writes `part-N+1` plus `_manifest-N+1.json`, and rebuilds `_billing` for D. |
-| 5 | Lines that don't parse are silently dropped | No `ignore_errors`. A file that fails to parse stays in place, is left out of the manifest (so it's never deleted), and is reported in a metric and a log line. Keys that don't match the batch layout are never touched. |
-| 6 | Schema guessing loses fields or precision (UUID typing, floats, new body fields) | Each row keeps the original event JSON unchanged in a **`raw` column**. Extracted columns are only for querying, and the id columns are pinned to `VARCHAR`. The Parquet file can always reproduce the JSONL. |
-| 7 | Two compaction runs at once | Run it as a k8s CronJob with `concurrencyPolicy: Forbid` (one runner). As a backup, a `_LOCK` object with the run id and start time; a stale lock older than the job timeout may be taken over. |
-| 8 | A bug in compaction itself | **Delayed deletion:** originals are deleted only `delete_after_days` (e.g. 7) after `_SUCCESS`. That's a window to detect a problem, fix it, delete the bad `part-*` files and re-compact from originals that still exist. |
-
-**Migration rollout** (the backlog run):
-1. Run with `compaction.delete: false` over the whole backlog.
-2. Check the result:
-   - **Event counts** per day and owner: JSONL against Parquet. They come for free from the manifests.
-   - **Billing totals** per month: `_billing` against ClickHouse, for the months ClickHouse still holds.
-   - **Spot checks:** download about 20 random sessions and traces from both sides and compare the `raw` events byte for byte.
-3. Turn deletion on. `delete_after_days` still applies.
-
-Pointer objects (`.sessions/`) are deleted together with their batches. They carry no data of their own.
-
-## Migration
-
-Migration isn't a separate step: the compaction job running over the existing backlog *is* the migration (see Write path).
-- It skips `media/`, which stays under the ingest prefix unchanged.
-- `.sessions/` pointers are deleted along with their batches.
-- The `ts` in old keys is already ingest time, so historical days are partitioned the same way as new ones.
-- Billing for historical months is closed once their days are compacted.
-
-To watch during the backlog run: OBS request rate and cost. The job should be throttled, e.g. a limited number of days at once, and able to resume (`_SUCCESS` per day makes it resumable).
+- **After compaction:** about 380 log objects (164 Parquet + 108 daily billing + 108 `_SUCCESS`), down from about 44k batch+pointer objects.
+- **Listing is slow:** listing 70k objects took **66 s**, about 1,000 objects/s. Today every list/search request lists an owner's or org's whole prefix. Day folders fix this.
+- **Keys with `/` in trace_type (pre-existing bug, fixed for new writes in `6b89fbd`):** model names such as `openai/gpt-4o` added path segments, so `parse_key_meta` failed and the service's list, search and presign silently skipped **8,683 batches / 2.2 GB**. The migration parses legacy keys from the right (`storage_probe.parse_batch_key`).
+- **Most traffic has no session, and that's real.** `duckdb --sessions 200` found no `fb-*` batches, so Langfuse-protocol clients always send `X-Session-Id`. The sessionless batches are OTEL ingest (`routes/otel.py`, header default `none`) whose spans carry no `session.id`, ADK `session_id` or `gen_ai.conversation.id`. So billing drill-down supports `trace_id`. The long-term fix is client side: OTEL agents setting `session.id`.
+- **OBS checks:** DuckDB `httpfs` works (DuckDB 1.5.3, `url_style=path`, `ssl=true`). Parquet range reads work: a `session_id` filter on a 4.1 MB, 20-row-group file fetched **204 KB in 2 ranged GETs (0.16 s)**, against 0.90 s for a full scan. `CreateBucket` / `ListBuckets` are denied.
 
 ## Open questions / to verify
 
-- ~~DuckDB `httpfs` against OBS~~ — confirmed working (2026-12-01, DuckDB 1.5.3, `url_style=path`, `ssl=true`).
-- ~~Parquet range reads on OBS~~ — confirmed: a `session_id` filter on a 4.1 MB, 20-row-group file fetched **204 KB in 2 ranged GETs (0.16 s)**, against 0.90 s for a full scan. Row-group pruning works, so no session index is needed.
-- **Compaction must pin the schema.** DuckDB infers `session_id` as `UUID` from the JSONL (`UUID('3d3e5fed-…')`). Other batches have non-UUID ids (`fb-…`, `none`, free text), so union-by-name across files would conflict. Read the JSONL with explicit `VARCHAR` columns for the id fields (`session_id`, `trace_id`, `id`, `project_id`, …), or cast them before writing Parquet.
-- ~~Bucket per month~~ — not possible: `CreateBucket`/`ListBuckets` are denied on OBS (2026-12-01). The design uses month prefixes under `{archive_prefix}`.
-- ~~Media retention~~ — decided: media is dropped with its month by `LastModified`, without moving it (see Retention).
-- **Drill-down unit:** by session or by trace, depending on the `--sessions` result.
-
-- Values for the compaction grace period (proposed 2 h), `delete_after_days` (proposed 7) and the month-close delay (proposed: once every day of the month is compacted, plus 1 day).
-- Find out whether any external client uses the presigned per-batch URLs (`/logs/urls`). Batches no longer exist as separate files.
-- Freshness: whether daily compaction is enough, or hourly with a nightly merge is needed.
-- Whether ingest-time `ts` in old keys is reliable for the whole history (clock skew between replicas).
-- Billing numbers move from ClickHouse event time to S3 ingest time. Check how much they differ near month boundaries before switching.
+- ~~databridge duplicate window~~ — decided: accept brief duplicates over a gap; dedupe by `id` downstream if needed.
+- ~~`/logs/urls` consumers~~ — none found in production; replaced by JSONL streaming from `/export` (see Log download API).
+- Values for the compaction grace period (proposed 2 h), `trash_retention_days` (proposed 7) and the month-close delay (proposed: once every day of the month is compacted, plus 1 day).
+- Ingest write latency with Parquet (DuckDB temp file vs `pyarrow` buffer): measure p95 added per request.
+- Whether ingest-time `ts` in legacy keys is reliable for the whole history (clock skew between replicas).
+- Billing moves from ClickHouse event time to S3 ingest time. Check how much they differ near month boundaries before switching.
