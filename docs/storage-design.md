@@ -83,20 +83,21 @@ While the backlog is being migrated, reads of not-yet-compacted history still go
 
 ### Daily totals: `logs/dt=D/_billing.parquet`
 
-The finest level of detail kept is one row per day, owner, session, model and provider:
+The finest level of detail kept is one row per day, owner, session, **trace**, model and provider. Trace is included because most measured traffic has no session (see Measured):
 
 | column | |
 |---|---|
 | `dt` | ingest day |
 | `project_id` | `tenant/user` (public key) |
-| `session_id` | `''` for events without a session |
+| `session_id` | `''` / `none` for events without a session |
+| `trace_id` | always set; the drill-down key for sessionless traffic |
 | `model`, `provider` | |
 | `requests` | number of generation events |
 | `input_tokens`, `output_tokens`, `total_tokens` | |
 | `input_cost`, `output_cost`, `cost` | USD |
 | `first_ts`, `last_ts` | first and last event time for this session in this group |
 
-Size: one row per active session per model per day, which is a few thousand rows and a few hundred KB.
+Size: one row per trace per model per day. On `lt-tagme` that's at most about 3k rows/day and about 100k rows/month, a few MB as Parquet.
 
 ### Month close: `{archive_prefix}/billing/YYYY-MM.parquet`
 
@@ -120,15 +121,15 @@ Once every day of month M has `_SUCCESS`, a close job joins that month's daily t
 Going from a bill to the sessions behind it:
 
 1. **Billing summary** shows totals by org and user.
-2. **User breakdown** comes from the same billing totals at full detail: one line per session with model, tokens and cost. This is cheap and works for any month, including dropped ones.
-3. **Session download:** `GET /api/public/sessions/{session_id}/export?period=YYYY-MM` (scoped like billing) works like this:
+2. **User breakdown** comes from the same billing totals at full detail: one line per session (traces grouped), plus one line per trace for sessionless traffic, with model, tokens and cost. This is cheap and works for any month, including dropped ones.
+3. **Session / trace download:** `GET /api/public/sessions/{session_id}/export?period=YYYY-MM`, or `/traces/{trace_id}/export` for sessionless traffic (both scoped like billing), works like this:
    - Take the session's days and owner from the billing totals. That gives an exact list of days, so there's no lookback guesswork.
    - Read the matching row groups from `{archive_prefix}/YYYY-MM/logs/dt=D/{pk}/part-0.parquet`. Read the ingest prefix (via `.sessions` pointers) for days not yet compacted.
    - Return the events (with prompts, completions and cost per generation) as JSONL, or as CSV with one row per generation.
 
 **Limit:** step 3 needs the month's prefix to still exist. After `drop-month`, the cost lines for each session (step 2) are still there, but the content of prompts and completions is gone. How long months are kept decides how far back full session download works.
 
-Events without a `session_id` are grouped under `''`. You can see their total cost, but you can't download them as a session. Exporting them by `trace_id` is a possible later addition.
+Sessionless events are drilled into by `trace_id` instead (step 3, trace download). Parquet files are sorted by `(session_id, start_time)`; a trace lookup still prunes row groups by `start_time` using the billing row's `first_ts`/`last_ts`, but not by id. If trace downloads get slow, sort sessionless rows by `trace_id` within the file.
 
 ## Object count and request cost (example: 200k requests/day, 50 owners, 2 replicas)
 
@@ -153,7 +154,7 @@ Events without a `session_id` are grouped under `''`. You can see their total co
 - **Listing is slow:** listing 70k objects took **66 s**, about 1,000 objects per second, which works out to one ~1 s page per 1,000 keys. Every current list/search request lists the whole prefix of an owner or org, so latency grows with history. At this scale that hurts more than the object count does.
 - **Media (26k objects) is now the largest group,** and it isn't compacted. It needs its own retention decision (see open questions).
 - **Keys with `/` in trace_type (pre-existing bug).** Model names such as `openai/gpt-4o` are used as the trace type. `sanitize_trace_type` replaces only `_`, so the `/` adds extra path segments to the key. `parse_key_meta` then fails on these keys, so the service's list, search and presign endpoints silently skip them: **8,683 batches / 2.2 GB are invisible today.** Compaction must parse these keys from the right (`storage_probe.parse_batch_key` shows how). Ingest should also replace `/`.
-- **Most batches have no session in the key.** `routes/ingestion.py` falls back to `fb-{random}` when `X-Session-Id` is missing, and that fallback wins over `body.sessionId`. On many days 100% of batches have no session in the key. Compaction reads `session_id` from each event body, so the real share is still unknown: run `storage_probe.py duckdb --sessions 200`. If bodies carry no session either, billing drill-down has to work by `trace_id` (or `trace_type` / model) rather than by session.
+- **Most batches have no session, and that's real, not a key artifact.** `duckdb --sessions 200` found **no `fb-*` batches at all**, so Langfuse-protocol clients always send `X-Session-Id`. The sessionless batches are `none`. They come from OTEL ingest (`routes/otel.py`: header default `none`), where the spans carried no `session.id`, ADK `session_id` or `gen_ai.conversation.id` attribute. `processing.ingest` then stamps `none` into the body too. So bodies don't hold a hidden session: **billing drill-down must support `trace_id`** for this traffic. The long-term fix is on the client side (OTEL agents setting `session.id`).
 
 ## Migration
 
