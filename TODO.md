@@ -12,19 +12,20 @@ no lifecycle rules, ingest unchanged). The earlier hourly-layout attempt is on b
 - [x] `duckdb --sessions 200` on OBS: no fb-* batches; sessionless traffic is OTEL `none` with no session attrs → billing grain includes `trace_id`, drill-down by session or trace.
 - [ ] Compaction: pin id columns to VARCHAR (DuckDB infers session_id as UUID).
 - [ ] Fix ingest: `sanitize_trace_type` must also replace `/` (8,683 batches / 2.2 GB currently invisible to list/search).
-- [ ] Decide: media retention.
+- [x] Media: dropped with its month (by `.meta.json` LastModified), not moved.
+- [ ] Media dedup: on a dedup hit in `POST /api/public/media`, rewrite `.meta.json` with `lastUsedAt` (needed before the first drop-month).
 - [ ] (Client side) OTEL agents should set `session.id` so traffic groups into sessions.
 - [ ] Config: `archive_prefix` (default `{key_prefix}-archive`, must not be under `{key_prefix}/`), compaction grace period.
-- [ ] Compaction job (`llogr compact`): find finished days under ingest prefix (by key `ts`), write
-      `logs/dt=D/{pk}/part-0.parquet` + `_billing.parquet` + `_SUCCESS`, then delete originals and `.sessions` pointers.
-      Idempotent, resumable, throttled.
-- [ ] Run compaction over the existing backlog (= migration).
+- [ ] Compaction job (`llogr compact`), per design "Write path" + "Safety": source set → `part-N.parquet` (with `raw`
+      column, VARCHAR ids) → verify counts → `_billing` → `_manifest-N.json` → `_SUCCESS`; delete phase from manifests
+      only, `delete_after_days` lag, `compaction.delete` switch; leftovers → next `part-N`; CronJob concurrencyPolicy: Forbid.
+- [ ] Migration: backlog run with `compaction.delete: false` → check counts / billing vs ClickHouse / raw spot checks → enable delete.
 - [ ] Month close: `{archive_prefix}/billing/YYYY-MM.parquet` once all days of the month have `_SUCCESS`.
 - [ ] Read path: day router (`_SUCCESS` → compacted Parquet, else ingest prefix) for list/search/session lookup.
 - [ ] Billing endpoints from S3 (closed months → `{archive_prefix}/billing/`, current month → daily `_billing` + ingest prefix);
       compare totals with ClickHouse around month boundaries before switching.
 - [ ] Download endpoints: `/api/public/sessions/{id}/export` and `/traces/{id}/export` (`?period=`), JSONL/CSV.
-- [ ] `llogr drop-month YYYY-MM` (refuses without the month's billing file).
+- [ ] `llogr drop-month YYYY-MM` (refuses without the month's billing file; also drops media by `.meta.json` LastModified).
 - [ ] Decide fate of presigned per-batch URLs (`/logs/urls`) — check external consumers.
 - [ ] Later: buffered ingest (new ingest key format; compaction parses both).
 
