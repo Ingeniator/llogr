@@ -1,0 +1,211 @@
+"""OBS operations probe for compaction (docs/storage-design.md, Operations).
+
+Checks that the configured credentials can do what compaction and drop-month need:
+CopyObject, multi-object DeleteObjects (CRC32 vs Content-MD5), single DeleteObject,
+LIST with Delimiter, and conditional PUT (If-None-Match, for the compaction lock).
+
+Writes only under {key_prefix}/_probe/obs-ops-<random>/ and deletes everything it wrote.
+
+    python3 obs_ops_probe.py --config /etc/tagme/configMap/config.yaml
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import os
+import sys
+import uuid
+from pathlib import Path
+
+import boto3
+from botocore.config import Config as BotoConfig
+from botocore.exceptions import ClientError
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from llogr.config import load_config  # noqa: E402
+from llogr.s3 import _s3_client_config  # noqa: E402
+
+RESULTS: list[tuple[str, bool, str]] = []
+
+
+def record(name: str, ok: bool, detail: str = "") -> None:
+    RESULTS.append((name, ok, detail))
+    print(f"  {'OK  ' if ok else 'FAIL'} {name}{(' — ' + detail) if detail else ''}")
+
+
+def err(e: Exception) -> str:
+    if isinstance(e, ClientError):
+        r = e.response.get("Error", {})
+        return f"{r.get('Code')}: {r.get('Message')} (HTTP {e.response.get('ResponseMetadata', {}).get('HTTPStatusCode')})"
+    return f"{type(e).__name__}: {e}"
+
+
+def make_client(s3_cfg, config: BotoConfig):
+    return boto3.client(
+        "s3",
+        endpoint_url=s3_cfg.endpoint,
+        aws_access_key_id=s3_cfg.access_key_id,
+        aws_secret_access_key=s3_cfg.secret_access_key,
+        region_name=s3_cfg.region,
+        config=config,
+    )
+
+
+def add_content_md5(params, **_):
+    """botocore hook: set Content-MD5 on DeleteObjects (what older S3 APIs / OBS expect)."""
+    body = params.get("body") or b""
+    if isinstance(body, str):
+        body = body.encode()
+    params["headers"]["Content-MD5"] = base64.b64encode(hashlib.md5(body).digest()).decode()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=os.getenv("LLOGR_CONFIG", "config.yaml"))
+    ap.add_argument("--keep", action="store_true", help="don't clean up (debugging)")
+    args = ap.parse_args()
+
+    s3_cfg = load_config(args.config).s3
+    client = make_client(s3_cfg, _s3_client_config(s3_cfg))
+    bucket = s3_cfg.bucket
+    root = f"{s3_cfg.key_prefix.strip('/')}/" if s3_cfg.key_prefix else ""
+    base = f"{root}_probe/obs-ops-{uuid.uuid4().hex[:8]}/"
+    import botocore
+    print(f"bucket={bucket} endpoint={s3_cfg.endpoint} style={s3_cfg.addressing_style} botocore={botocore.__version__}")
+    print(f"probe prefix: {base}\n")
+
+    written: set[str] = set()
+
+    def put(key: str, body: bytes, **kw):
+        client.put_object(Bucket=bucket, Key=key, Body=body, **kw)
+        written.add(key)
+
+    try:
+        # 1. setup
+        print("[1] PUT test objects")
+        small = b'{"probe": true}\n'
+        big = os.urandom(6 * 1024 * 1024)  # 6 MB, incompressible
+        try:
+            for i in range(4):
+                put(f"{base}src/obj-{i}.jsonl", small)
+            put(f"{base}src/big.bin", big)
+            put(f"{base}src/media/m1.meta.json", b'{"mediaId":"m1"}', ContentType="application/json")
+            record("PutObject", True, "6 objects (one 6 MB)")
+        except Exception as e:  # noqa: BLE001
+            record("PutObject", False, err(e))
+            return
+
+        # 2. CopyObject (server-side), small and large, verify size/etag
+        print("\n[2] CopyObject (server-side, like move-to-trash and media copy)")
+        for name in ("obj-0.jsonl", "big.bin", "media/m1.meta.json"):
+            src, dst = f"{base}src/{name}", f"{base}trash/dt=2026-12-01/{name}"
+            try:
+                client.copy_object(Bucket=bucket, Key=dst, CopySource={"Bucket": bucket, "Key": src})
+                written.add(dst)
+                hs, hd = client.head_object(Bucket=bucket, Key=src), client.head_object(Bucket=bucket, Key=dst)
+                same = hs["ContentLength"] == hd["ContentLength"] and hs["ETag"] == hd["ETag"]
+                record(f"CopyObject {name}", same,
+                       f"size {hd['ContentLength']}, etag {'matches' if same else 'DIFFERS'}; "
+                       f"LastModified src={hs['LastModified']:%H:%M:%S} dst={hd['LastModified']:%H:%M:%S}")
+            except Exception as e:  # noqa: BLE001
+                record(f"CopyObject {name}", False, err(e))
+
+        # 2b. CopyObject with metadata replace (media .meta.json rewrite during copy)
+        try:
+            dst = f"{base}trash/dt=2026-12-01/media/m1-replaced.meta.json"
+            client.copy_object(Bucket=bucket, Key=dst, CopySource={"Bucket": bucket, "Key": f"{base}src/media/m1.meta.json"},
+                               MetadataDirective="REPLACE", ContentType="application/json",
+                               Metadata={"original-ts": "2026-09-01T00:00:00Z"})
+            written.add(dst)
+            md = client.head_object(Bucket=bucket, Key=dst).get("Metadata", {})
+            record("CopyObject MetadataDirective=REPLACE", md.get("original-ts") == "2026-09-01T00:00:00Z", f"metadata={md}")
+        except Exception as e:  # noqa: BLE001
+            record("CopyObject MetadataDirective=REPLACE", False, err(e))
+
+        # 3. LIST with Delimiter
+        print("\n[3] ListObjectsV2 with Delimiter='/'")
+        try:
+            resp = client.list_objects_v2(Bucket=bucket, Prefix=f"{base}src/", Delimiter="/")
+            files = [o["Key"].rsplit("/", 1)[-1] for o in resp.get("Contents", [])]
+            dirs = [p["Prefix"] for p in resp.get("CommonPrefixes", [])]
+            ok = "big.bin" in files and any(d.endswith("media/") for d in dirs)
+            record("List with Delimiter", ok, f"files={files} prefixes={dirs}")
+        except Exception as e:  # noqa: BLE001
+            record("List with Delimiter", False, err(e))
+
+        # 4. DeleteObjects (multi) — default client config (as llogr uses it)
+        print("\n[4] DeleteObjects (multi-object delete)")
+        batch1 = [f"{base}src/obj-1.jsonl", f"{base}src/obj-2.jsonl"]
+        try:
+            r = client.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": k} for k in batch1], "Quiet": False})
+            deleted = {d["Key"] for d in r.get("Deleted", [])}
+            errors = r.get("Errors", [])
+            record("DeleteObjects (llogr client config)", deleted == set(batch1) and not errors,
+                   f"deleted={len(deleted)} errors={errors}")
+            written -= deleted
+        except Exception as e:  # noqa: BLE001
+            record("DeleteObjects (llogr client config)", False, err(e))
+
+            # 4b. retry with explicit Content-MD5 header
+            md5_client = make_client(s3_cfg, _s3_client_config(s3_cfg))
+            md5_client.meta.events.register("before-sign.s3.DeleteObjects", add_content_md5)
+            try:
+                r = md5_client.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": k} for k in batch1]})
+                deleted = {d["Key"] for d in r.get("Deleted", [])}
+                record("DeleteObjects with Content-MD5 hook", deleted == set(batch1), f"deleted={len(deleted)}")
+                written -= deleted
+            except Exception as e2:  # noqa: BLE001
+                record("DeleteObjects with Content-MD5 hook", False, err(e2) + " → use single DeleteObject")
+
+        # 5. single DeleteObject
+        print("\n[5] DeleteObject (single)")
+        try:
+            k = f"{base}src/obj-3.jsonl"
+            client.delete_object(Bucket=bucket, Key=k)
+            written.discard(k)
+            try:
+                client.head_object(Bucket=bucket, Key=k)
+                record("DeleteObject", False, "object still exists after delete")
+            except ClientError:
+                record("DeleteObject", True)
+        except Exception as e:  # noqa: BLE001
+            record("DeleteObject", False, err(e))
+
+        # 6. Conditional PUT (If-None-Match: *) for the compaction lock
+        print("\n[6] Conditional PUT If-None-Match='*' (compaction _LOCK)")
+        lock = f"{base}_control/_LOCK"
+        try:
+            put(lock, b'{"run":"a"}', IfNoneMatch="*")
+            try:
+                client.put_object(Bucket=bucket, Key=lock, Body=b'{"run":"b"}', IfNoneMatch="*")
+                body = client.get_object(Bucket=bucket, Key=lock)["Body"].read()
+                record("If-None-Match honoured", False,
+                       f"second PUT succeeded (content now {body!r}) → OBS ignores it; rely on CronJob concurrencyPolicy only")
+            except ClientError as e:
+                code = e.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                record("If-None-Match honoured", code in (409, 412), f"second PUT rejected: {err(e)}")
+        except TypeError:
+            record("If-None-Match honoured", False, "this botocore has no IfNoneMatch parameter")
+        except Exception as e:  # noqa: BLE001
+            record("If-None-Match honoured", False, f"first PUT failed: {err(e)}")
+
+    finally:
+        if args.keep:
+            print(f"\nkept {len(written)} objects under {base}")
+        else:
+            for k in sorted(written):
+                try:
+                    client.delete_object(Bucket=bucket, Key=k)
+                except Exception as e:  # noqa: BLE001
+                    print(f"  cleanup failed for {k}: {err(e)}")
+            print(f"\ncleaned up {len(written)} objects under {base}")
+
+    print("\nSummary")
+    for name, ok, _ in RESULTS:
+        print(f"  {'OK  ' if ok else 'FAIL'} {name}")
+
+
+if __name__ == "__main__":
+    main()

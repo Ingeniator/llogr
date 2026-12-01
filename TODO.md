@@ -17,29 +17,34 @@ no lifecycle rules). The earlier hourly-layout attempt is on branch `wip/hourly-
 
 ## Next steps
 
-- [ ] Shared Parquet schema in code (JSONL-compatible top-level columns, fixed types, VARCHAR ids, `body` JSON, `raw`).
+- [ ] Shared Parquet schema in code (JSONL-compatible top-level columns, fixed types, VARCHAR ids, `body` JSON, `raw`,
+      `ingested_at`; `llogr.schema_version` in file metadata).
 - [ ] Config: `store_prefix` (default `{key_prefix}-store`, must not be under `{key_prefix}/`), grace period,
       `trash_retention_days`, `compaction.delete`.
-- [ ] Ingest: write `b-….parquet` to `{store_prefix}/logs/YYYY-MM/dt=D/{pk}/`, no `.sessions` pointers;
+- [ ] Ingest: `ingest.target: store | legacy` switch (rollback); write `b-….parquet` to `{store_prefix}/logs/YYYY-MM/dt=D/{pk}/`, no `.sessions` pointers;
       measure added p95 latency (DuckDB temp file vs pyarrow buffer).
 - [ ] Read path: day router (`_SUCCESS` → `part-*`, else `b-*` + legacy keys until migrated) for list/search/session lookup;
       search over `raw`/`body`.
 - [ ] Compaction job (`llogr compact`), per design "Write path" + "Safety": source set (`b-*` + legacy JSONL) → `part-N`
-      → verify counts → `billing/daily` → `_manifest-N.json` → `_SUCCESS` → move manifest keys to `trash/dt=D/`;
+      → remove exact duplicates (same id + raw; conflicts counted) → verify counts → `billing/daily` → `_manifest-N.json`
+      → `_SUCCESS` → move manifest keys to `trash/dt=D/`; legacy trash purge gated by env `LLOGR_MIGRATION_PURGE_LEGACY`;
       purge trash; leftovers → next `part-N`; daily CronJob, concurrencyPolicy: Forbid.
-- [ ] Billing endpoints from S3 only: `billing/monthly` for closed months, `billing/daily` + incremental per-file totals
+- [ ] Billing endpoints from S3 only: `billing/monthly` (latest version) for closed months, `billing/daily` + incremental totals
+      with the same duplicate rule; partial days by `ingested_at`;
       (list day folders, then check markers) for the current period; contract unchanged for yallmp `billing_sync`.
 - [ ] Test: billing totals for a day are identical before and after compaction (yallmp sync is raise-only).
-- [ ] Month close: `billing/monthly/YYYY-MM.parquet` once all days of the month have `_SUCCESS`.
-- [ ] `/api/public/export` reads the S3 store (not ClickHouse) and streams `raw` as JSONL (`format=csv` per generation);
+- [ ] Month close: all days `_SUCCESS` + no `b-*` left + delay; late leftover → alert + `YYYY-MM.vN.parquet`.
+- [ ] `/api/public/export` reads the S3 store (not ClickHouse) and streams `raw` as JSONL (`format=csv` per generation),
+      ranges on `ingested_at`, `max_range_days` / `max_rows`, refuses `session_id=none`, removes exact duplicates;
       filters: session_id, trace_id, trace_type, input_hash, type. Used for session/trace drill-down.
 - [ ] `/logs/list` → metadata only (file-name fields / billing rows); `/logs` and `/logs/urls` → 410 Gone for one release, then remove.
 - [ ] Move `browser.html` to `/export` + `/logs/list`; update `load-tests/test_llogr.py`.
-- [ ] `llogr drop-month YYYY-MM` (refuses without `billing/monthly`; also drops media by `.meta.json` LastModified).
+- [ ] `llogr drop-month YYYY-MM` (manual only): dry-run by default, `--execute`, audit to `_control/drops/`; refuses
+      without latest `billing/monthly` and for current/previous month; drops media by `.meta.json` LastModified.
 - [ ] Media: `_media_key` → `{store_prefix}/media/{pk}/…`; lookup + dedup fall back to the legacy path until the copy is done.
 - [ ] Media dedup: on a dedup hit in `POST /api/public/media`, rewrite `.meta.json` with `lastUsedAt` (before the first drop-month).
-- [ ] Migration: copy legacy media pairs (`.bin` first) to `{store_prefix}/media/`, keep original time for drop-month,
-      verify, move originals to trash; then remove the fallback and the legacy read path.
+- [ ] Migration: copy legacy media pairs (`.bin` first) to `{store_prefix}/media/` (dropped by copy month), verify,
+      move originals to `trash/dt=<copy day>/`; then remove the fallback and the legacy read path.
 - [ ] Legacy listing with `Delimiter='/'` (skip `media/` and `.sessions/`) — useful now, until the migration is done.
 - [ ] Metric: p95 latency of queries touching today's data (decides whether hourly compaction is ever needed).
 - [ ] Migration rollout: deploy new ingest + point databridge S3 datasource at `{store_prefix}/logs/` → backlog run with
@@ -47,10 +52,18 @@ no lifecycle rules). The earlier hourly-layout attempt is on branch `wip/hourly-
       → remove legacy read path.
 - [ ] (Client side) OTEL agents should set `session.id`.
 
+- [ ] Run on OBS: `scripts/obs_ops_probe.py`, `scripts/parquet_write_bench.py --batches 200 --upload`,
+      `scripts/legacy_ts_check.py`; record results in the design doc.
+- [ ] Chart: compaction CronJob (02:30 UTC, Forbid, deadline, DuckDB memory + emptyDir temp), config `compaction:` section.
+- [ ] Metrics + alerts (last success day, days pending, unreadable files, duplicates/conflicts, trash bytes, month reopened).
+- [ ] Integration tests (moto): crash injection per step, leftovers, month reopen, duplicates, billing equality,
+      lock, legacy reader, mid-compaction read, drop-month.
+- [ ] Billing switch to S3 only after current + previous period are compacted and checked vs ClickHouse
+      (S3 slightly lower is accepted).
+
 ## Open questions
 
-- ~~databridge duplicate window~~ — accepted (duplicates over gaps; dedupe by `id` later).
-- ~~`/logs/urls` consumers~~ — none in production; replaced by `/export` JSONL streaming.
+See the numbered list at the end of `docs/storage-design.md`.
 
 ## Deferred review findings (current code, until the read path is replaced)
 
