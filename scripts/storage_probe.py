@@ -3,12 +3,14 @@
 Uses the same config loader as the service, so vault refs and env vars resolve the same way.
 
     uv run python scripts/storage_probe.py --config config.yaml count [--csv days.csv] [--max-objects N]
-    uv run python scripts/storage_probe.py --config config.yaml duckdb [--write] [--keep]
+    uv run python scripts/storage_probe.py --config config.yaml duckdb [--sessions N] [--write] [--keep]
     uv run python scripts/storage_probe.py --config config.yaml buckets [--try-create NAME]
 
 count    READ-ONLY. Lists the ingest bucket (LIST only, no GETs) and reports objects per day, owners,
          sessions, pointer/media counts and the projected compacted object count.
 duckdb   Without --write: READ-ONLY, reads one existing JSONL batch through DuckDB httpfs.
+         --sessions N: READ-ONLY, reads N batches stored with an fb-* session and reports how many
+         carry body.sessionId (decides whether billing drill-down by session will work).
          With --write: also uploads a ~13 MB test Parquet file under {key_prefix}/_probe/, checks
          that a session_id filter reads only a few row groups (HTTP range requests), then deletes it
          (unless --keep).
@@ -26,6 +28,7 @@ import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 import boto3
@@ -33,9 +36,37 @@ import boto3
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from llogr.config import S3Config, Settings, load_config  # noqa: E402
-from llogr.s3 import _s3_client_config, parse_key_meta  # noqa: E402
+from llogr.s3 import S3_KEY_TS_FORMAT, _s3_client_config  # noqa: E402
 
 EMPTY_SESSIONS = {"", "none", "unknown"}
+
+
+@dataclass
+class BatchKey:
+    owner: str
+    session_id: str
+    trace_type: str
+    ts: datetime
+
+
+def parse_batch_key(rel: str) -> BatchKey | None:
+    """Parse '{owner}/{session}_{trace}_{trace_type}_{hash}_{ts}_{uuid}.jsonl' from the right.
+
+    Unlike llogr.s3.parse_key_meta this also handles trace types containing '/'
+    (e.g. 'openai/gpt-4o'), which the service writes as extra path segments.
+    """
+    if not rel.endswith((".jsonl", ".json")):
+        return None
+    name = rel.removesuffix(".jsonl").removesuffix(".json")
+    try:
+        rest, _hash, ts_str, _uuid = name.rsplit("_", 3)
+        owner_sess_trace, trace_type = rest.rsplit("_", 1)   # trace_type has no '_' (sanitized)
+        # owner ends at the last '/' before the session; trace_type '/' parts are already split off
+        owner, sess_trace = owner_sess_trace.rsplit("/", 1)
+        ts = datetime.strptime(ts_str, S3_KEY_TS_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return BatchKey(owner=owner, session_id=sess_trace.split("_", 1)[0], trace_type=trace_type, ts=ts)
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -71,7 +102,9 @@ class DayStats:
     bytes: int = 0
     owners: set[str] = field(default_factory=set)
     sessions: set[tuple[str, str]] = field(default_factory=set)  # (owner, session)
-    no_session_batches: int = 0
+    fallback_session_batches: int = 0   # fb-* : no X-Session-Id header (body sessionId may still exist)
+    none_session_batches: int = 0
+    slash_type_batches: int = 0
 
 
 def cmd_count(settings: Settings, args) -> None:
@@ -101,24 +134,27 @@ def cmd_count(settings: Settings, args) -> None:
             elif "/media/" in rel:
                 kind = "media"
             else:
-                meta = parse_key_meta(rel) if rel.endswith((".jsonl", ".json")) else None
-                if meta is None:
+                bk = parse_batch_key(rel)
+                if bk is None:
                     kind = "other"
                     if len(unparsed_samples) < 5:
                         unparsed_samples.append(key)
                 else:
                     kind = "batch"
-                    owner = rel.rsplit("/", 1)[0]
-                    day = meta.timestamp.strftime("%Y-%m-%d")
-                    d = days[day]
+                    d = days[bk.ts.strftime("%Y-%m-%d")]
                     d.batches += 1
                     d.bytes += size
-                    d.owners.add(owner)
-                    owners_all.add(owner)
-                    if meta.session_id in EMPTY_SESSIONS or meta.session_id.startswith("fb-"):
-                        d.no_session_batches += 1
+                    d.owners.add(bk.owner)
+                    owners_all.add(bk.owner)
+                    if "/" in bk.trace_type or rel.count("/") > bk.owner.count("/") + 1:
+                        d.slash_type_batches += 1
+                        totals["batch: trace_type with '/'"] += 1
+                    if bk.session_id.startswith("fb-"):
+                        d.fallback_session_batches += 1
+                    elif bk.session_id in EMPTY_SESSIONS:
+                        d.none_session_batches += 1
                     else:
-                        d.sessions.add((owner, meta.session_id))
+                        d.sessions.add((bk.owner, bk.session_id))
             totals[kind] += 1
             total_bytes[kind] += size
 
@@ -135,7 +171,10 @@ def cmd_count(settings: Settings, args) -> None:
 
     print(f"\nBucket: {s3_cfg.bucket}   prefix: '{root}'   listed {seen:,} objects in {elapsed:,.0f}s")
     print("\nObjects by kind")
-    for kind in ("batch", "pointer", "media", "other"):
+    for kind in ("batch", "batch: trace_type with '/'", "pointer", "media", "other"):
+        if kind.startswith("batch:"):
+            print(f"    of which trace_type contains '/'  {totals[kind]:>8,}   (invisible to the service's list/search)")
+            continue
         print(f"  {kind:<8} {totals[kind]:>12,}   {human(total_bytes[kind]):>12}")
     if unparsed_samples:
         print("  sample 'other' keys:")
@@ -147,10 +186,10 @@ def cmd_count(settings: Settings, args) -> None:
         return
 
     print("\nPer day (by ingest ts in key)")
-    print(f"  {'day':<10} {'batches':>10} {'size':>11} {'owners':>7} {'sessions':>9} {'no-sess':>8}")
+    print(f"  {'day':<10} {'batches':>8} {'size':>11} {'owners':>6} {'sessions':>8} {'fb-*':>7} {'none':>6} {'slash':>6}")
     for day, d in ordered:
-        print(f"  {day:<10} {d.batches:>10,} {human(d.bytes):>11} {len(d.owners):>7,} "
-              f"{len(d.sessions):>9,} {d.no_session_batches:>8,}")
+        print(f"  {day:<10} {d.batches:>8,} {human(d.bytes):>11} {len(d.owners):>6,} {len(d.sessions):>8,} "
+              f"{d.fallback_session_batches:>7,} {d.none_session_batches:>6,} {d.slash_type_batches:>6,}")
 
     n_days = len(ordered)
     batches = sum(d.batches for _, d in ordered)
@@ -167,16 +206,21 @@ def cmd_count(settings: Settings, args) -> None:
     print(f"  avg batch size           {human(sum(d.bytes for _, d in ordered) / batches)}")
     print(f"  objects now (all kinds)  {seen:,}")
     print(f"  after compaction         ~{compacted + 2 * n_days:,} objects "
-          f"({compacted:,} Parquet + {n_days:,} _billing + {n_days:,} _SUCCESS) in {len(months)} monthly buckets")
+          f"({compacted:,} Parquet + {n_days:,} _billing + {n_days:,} _SUCCESS) in {len(months)} month prefixes")
     print(f"  billing rows (≥)         ~{billing_rows:,} (owner×session×day, before model/provider split)")
+    fb = sum(d.fallback_session_batches for _, d in ordered)
+    print(f"  batches w/o header session {fb:,} fb-* + {sum(d.none_session_batches for _, d in ordered):,} none "
+          f"(fb-* may still carry body.sessionId — see `duckdb --sessions`)")
     print(f"  compaction work          {batches + totals['pointer']:,} GET/DELETE-ish requests for the backlog")
 
     if args.csv:
         with open(args.csv, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["day", "batches", "bytes", "owners", "sessions", "no_session_batches"])
+            w.writerow(["day", "batches", "bytes", "owners", "sessions",
+                        "fallback_session_batches", "none_session_batches", "slash_type_batches"])
             for day, d in ordered:
-                w.writerow([day, d.batches, d.bytes, len(d.owners), len(d.sessions), d.no_session_batches])
+                w.writerow([day, d.batches, d.bytes, len(d.owners), len(d.sessions),
+                            d.fallback_session_batches, d.none_session_batches, d.slash_type_batches])
         print(f"\nPer-day CSV written to {args.csv}")
 
 
@@ -222,6 +266,33 @@ def http_log(conn) -> list[tuple] | None:
         return None
 
 
+def check_body_sessions(conn, client, s3_cfg: S3Config, root: str, n: int) -> None:
+    """Do batches stored with an fb-* (header fallback) session carry body.sessionId?"""
+    print(f"\n[1b] body.sessionId in up to {n} fb-* batches (read-only)")
+    keys: list[str] = []
+    for page in client.get_paginator("list_objects_v2").paginate(Bucket=s3_cfg.bucket, Prefix=root):
+        for obj in page.get("Contents", []):
+            bk = parse_batch_key(obj["Key"][len(root):])
+            if bk and bk.session_id.startswith("fb-"):
+                keys.append(obj["Key"])
+        if len(keys) >= n * 20:
+            break
+    if not keys:
+        print("    no fb-* batches found")
+        return
+    step = max(len(keys) // n, 1)
+    sample = keys[::step][:n]
+    urls = ", ".join(f"'s3://{s3_cfg.bucket}/{k}'" for k in sample)
+    rows = conn.execute(f"""
+        SELECT count(*) AS events,
+               count(DISTINCT filename) FILTER (WHERE coalesce(session_id, '') <> '') AS files_with_session,
+               count(DISTINCT session_id) FILTER (WHERE coalesce(session_id, '') <> '') AS distinct_sessions
+        FROM read_json_auto([{urls}], union_by_name = true, filename = true)
+    """).fetchone()
+    print(f"    files sampled={len(sample)} events={rows[0]} files_with_body_session={rows[1]} "
+          f"distinct_sessions={rows[2]}")
+
+
 def cmd_duckdb(settings: Settings, args) -> None:
     s3_cfg = settings.s3
     client = s3_client(s3_cfg)
@@ -247,6 +318,9 @@ def cmd_duckdb(settings: Settings, args) -> None:
             f"SELECT count(*), any_value(session_id) FROM read_json_auto('s3://{s3_cfg.bucket}/{sample}')"
         ).fetchone()
         print(f"    OK  {sample}\n        rows={n} session_id={sess!r} in {time.monotonic() - t:.2f}s")
+
+    if args.sessions:
+        check_body_sessions(conn, client, s3_cfg, root, args.sessions)
 
     if not args.write:
         print("\n[2] Parquet write/range-read test skipped (pass --write to run it)")
@@ -367,6 +441,8 @@ def main() -> None:
     d = sub.add_parser("duckdb", help="DuckDB/httpfs read check; --write adds a Parquet range-read test")
     d.add_argument("--write", action="store_true", help="upload, query and delete a test Parquet file")
     d.add_argument("--keep", action="store_true", help="don't delete the test Parquet file")
+    d.add_argument("--sessions", type=int, default=0, metavar="N",
+                   help="read N fb-* batches and check whether events carry body.sessionId")
 
     b = sub.add_parser("buckets", help="list buckets; optionally test create/delete")
     b.add_argument("--try-create", metavar="NAME", help="create and immediately delete an empty bucket NAME")
