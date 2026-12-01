@@ -56,8 +56,21 @@ no lifecycle rules). The earlier hourly-layout attempt is on branch `wip/hourly-
 - [x] `scripts/parquet_write_bench.py` on OBS: DuckDB adds p50 91 ms / p95 194 ms per batch → accepted; write in
       `asyncio.to_thread`, fixed schema instead of `read_json_auto`.
 - [x] `scripts/legacy_ts_check.py` on OBS: key ts reliable (delta 0.2–7.9 s, no day/month changes).
-- [ ] `obs_ops_probe.py --timing` on lt-tagme and production; replace the assumed copy time / parallel speed-up
-      in the compaction time estimate.
+- [x] `obs_ops_probe.py --timing` on lt-tagme: ~42 obj/s cap for GET and Copy (2× over 1 thread) → migration ~1 h.
+- [ ] Production bucket is out of quota (per bucket): new bucket (name, creation, CORS); service gets the new credentials.
+- [ ] `s3.legacy` connection (bucket/prefix/credentials via vault) in the CronJob config only; old bucket is read + delete
+      only: no trash, delete manifest keys after sign-off; media copy GET (legacy creds) + PUT (new creds), copied early;
+      backlog newest day first; service has no legacy read path.
+- [ ] Chart: CronJob config map with `s3.legacy` vault refs (`S3_LEGACY_ACCESS_KEY_ID`, `S3_LEGACY_SECRET_ACCESS_KEY`).
+- [x] Production count: 9.98M objects / ~703 GB, 163 days to 2026-09-30, 68 % slash keys, 61k batches/day lately.
+- [ ] URGENT: production S3 has no logs after 2026-09-30; ClickHouse October data expires ~2026-12-29 → decide on recovery.
+- [ ] Production timing on the new bucket (`--parallel 4/8/32`, watch pod CPU).
+- [ ] Migration as Indexed Job: `llogr migrate index` (one LIST pass → per-day key index + shard plan by batch count +
+      cutover day) → `llogr migrate run` (Indexed Job, shard per day range / media owners, per-shard lock, skip `_SUCCESS`)
+      → `llogr migrate finish` (verify, close months, `_DONE`) → purge shards after sign-off. Size-capped parts,
+      DuckDB memory limit + spill volume per pod.
+- [ ] Check whether parallel pods scale: `obs_ops_probe.py --timing` in two pods at once on the new bucket.
+- [ ] Ingest buffering per replica (N s / M MB) in v1: required at 61k–160k requests/day.
 - [ ] Chart: compaction CronJob (02:30 UTC, Forbid, deadline, DuckDB memory + emptyDir temp), config `compaction:` section.
 - [ ] Metrics + alerts (last success day, days pending, unreadable files, duplicates/conflicts, trash bytes, month reopened).
 - [ ] Integration tests (moto): crash injection per step, leftovers, month reopen, duplicates, billing equality,

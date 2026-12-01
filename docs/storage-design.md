@@ -57,6 +57,7 @@ Numbers are from the `lt-tagme` measurements (see [Measured](#measured-lt-tagme-
 6. **Media moves to `{store_prefix}/media/` (decided 2026-12-01),** so after the migration llogr uses a single prefix and `{key_prefix}/` can be retired.
 7. **S3 is the single source of truth for billing** (decided 2026-12-01). Billing endpoints no longer need ClickHouse. A ClickHouse + S3 hybrid was considered and declined. ClickHouse stays as an **analytics-only** store (see [ClickHouse](#clickhouse-after-the-change)).
 8. **Compaction removes exact duplicates by event id (decided 2026-12-01).** Rows with the same event `id` **and** identical `raw` are kept once. Billing totals for uncompacted days apply the same rule, so totals don't change when a day is compacted.
+9. **The store can live in a new bucket, and the migration can read the legacy data from the old one (decided 2026-12-01).** The production bucket is out of quota: OBS rejects every `PutObject` with `QuotaExceeded`. So the old bucket is treated as **read + delete only**, and nothing is ever written to it, not even trash. See [Migration from a separate bucket](#migration-from-a-separate-bucket).
 
 ## Layout
 
@@ -86,6 +87,7 @@ Everything lives in the one shared bucket (`lt-tagme` on the load-test environme
 - **File names keep today's metadata fields** (session, trace, type, hash, ts, uuid). List filters and session lookup on not-yet-compacted days work from the name alone, without opening files.
 - **`store_prefix` must not start with `{key_prefix}/`:** the legacy code and the migration scan list all of `{key_prefix}/`.
 - **No bucket admin needed:** each month is just a new prefix, and CORS comes from the bucket. Moving to a dedicated bucket later only changes `bucket` + `store_prefix` in config.
+- **The legacy prefix may be in another bucket** (`s3.legacy`, see [Migration from a separate bucket](#migration-from-a-separate-bucket)). Then `{store_prefix}/` sits in the new bucket and `{key_prefix}/` stays in the old one.
 
 ## Parquet columns
 
@@ -135,7 +137,7 @@ Batch files and compacted files share **one schema**. It's the same set of top-l
 
    One loop covers both the one-off backlog run and the daily schedule ("compact every finished day that still has batch files or legacy keys, move its originals to trash, purge old trash").
 
-3. **Later (optional): buffering at ingest** (write one `b-*` file per N seconds or N MB instead of per request) to cut ingest objects. Batch files already carry their metadata as columns, so only the file name changes: it would no longer hold a single session.
+3. **Buffering at ingest, required for production (see [What production's scale changes](#what-productions-scale-changes)):** write one `b-*` file per replica per N seconds or N MB, instead of one per request. This cuts ingest objects. How a buffered request is acknowledged (wait for the flush, or acknowledge at once and risk losing the buffer on a crash) is an open question. Batch files already carry their metadata as columns, so only the file name changes: it would no longer hold a single session.
 
 ## Read path
 
@@ -386,7 +388,7 @@ Migration is the compaction job reading the legacy backlog (see Write path), wit
    - For each `{key_prefix}/{pk}/media/{media_id}.meta.json` + `.bin`: server-side `CopyObject` to `{store_prefix}/media/{pk}/…`. Copying the `.bin` first keeps a pair from ever existing without its blob.
    - Verify size and ETag, then move the originals to `trash/dt=<copy day>/` (same purge rule as other originals).
    - `CopyObject` sets a new `LastModified`, which would make every copied pair look current to `drop-month`. **Decision:** the copied pairs are dropped by their **copy month**, not their original month. Old media then lives one retention period longer than its logs, but `drop-month` keeps working from LIST data alone, with no special case. The original times stay in the `.meta.json` body (`createdAt`, `uploadedAt`) for reference. At ~1.9 GB, the extra retention costs little.
-   - Until the copy finishes, media lookups and the dedup check try `{store_prefix}/media/` first, then the legacy path. This fallback is removed with the legacy read path.
+   - Until the copy finishes, media lookups and the dedup check try `{store_prefix}/media/` first, then the legacy path. This fallback is removed with the legacy read path. (Same-bucket case only; with a separate legacy bucket the service has no fallback, see below.)
    - About 26k copy requests plus the same number of deletes: cheap at this scale.
 6. **Close historical months** (`billing/monthly`).
 7. **Switch billing to S3.** Until the backlog covers the current and previous period, `/billing/summary` stays on ClickHouse, because S3 would be missing the current month's legacy days. Switch when every day of those periods has `_SUCCESS`, after the totals check against ClickHouse (step 3). Expect S3 to be slightly **lower** than ClickHouse: ClickHouse doesn't remove retry duplicates, and it counts by event time rather than ingest time. **That difference is accepted (decided 2026-12-01).** The check is about explaining it (duplicates removed, boundary events), not about matching to the cent.
@@ -394,42 +396,108 @@ Migration is the compaction job reading the legacy backlog (see Write path), wit
 
 Watch the OBS request rate during the backlog run. The job should be throttled (a limited number of days per run) and resumable (`_SUCCESS` per day).
 
+### Migration from a separate bucket
+
+Production's bucket is out of quota (2026-12-01: `PutObject` → `QuotaExceeded`; ingest and media uploads fail). The store therefore goes into a **new bucket**, and the legacy data is read from the old one.
+
+**Config:**
+```yaml
+s3:                      # the store: new bucket (ingest, compaction output, media, billing)
+  bucket: <new bucket>
+  store_prefix: tagme-ailogs-store
+  ...
+  legacy:                # CronJob config only; defaults to the s3 connection above (same-bucket case)
+    bucket: <old bucket>
+    key_prefix: tagme-ailogs/
+    access_key_id: vault:S3_LEGACY_ACCESS_KEY_ID
+    secret_access_key: vault:S3_LEGACY_SECRET_ACCESS_KEY
+    endpoint / region     # optional, default to s3.*
+```
+
+**Who gets which credentials (decided 2026-12-01; the quota is per bucket):**
+- **The llogr service** gets only the **new** bucket's credentials. Its `s3.legacy` is unset.
+- **The compaction CronJob** gets both: `s3` for the new bucket and `s3.legacy` for the old one. Both come from vault, through `vault:` references in its own config map.
+- So only the CronJob ever touches the old bucket: it reads legacy batches and media, and deletes them after sign-off.
+
+**Rules for the old bucket: read and delete only.** A full bucket rejects every write, including a `CopyObject` into its own `trash/`. So with `s3.legacy` set:
+- **Originals aren't moved to trash.** They stay where they are, and the manifests record them. That's the rollback copy: nothing in the old bucket changes until sign-off.
+- **After sign-off** (`LLOGR_MIGRATION_PURGE_LEGACY=true`, step 8), compaction deletes the legacy keys listed in manifests with `DeleteObjects`. Deletes need no quota, and they free the old bucket. Pointers are deleted the same way. Nothing is ever deleted by prefix.
+- **Media copy** (step 5) goes from the old bucket to `{store_prefix}/media/` in the new one. The two buckets have separate credentials, so a server-side `CopyObject` (signed by one set of credentials, which must be able to read the source) isn't available. The copy is **GET with the legacy credentials, then PUT with the new ones**, through the CronJob pod (~1.9 GB on `lt-tagme`; production to be counted). If the admin later grants the new credentials read access on the old bucket, it switches to server-side copy. Originals are deleted after sign-off, like batches.
+- **The service has no legacy read path.** It doesn't have the old bucket's credentials, so data still in the old bucket isn't visible in llogr (list, search, sessions, `/export`, media) until the migration has compacted it into the new bucket. Nothing is lost; it appears day by day as the backlog run progresses. Because of this:
+  - The backlog runs **newest day first**, so recent data comes back first. Per-day `_SUCCESS` makes the order irrelevant for correctness.
+  - **Media is copied early,** before or alongside the first backlog run, since media lookups for old traces fail until their pair is in the new bucket. No media fallback is needed in the service.
+  - **Billing stays on ClickHouse** until the current and previous period are compacted (step 7, unchanged).
+- **databridge** points its S3 datasource at the new bucket's `{store_prefix}/logs/`.
+
+**Before rollout, check with the OBS admin:**
+- ~~Is the quota per bucket or per account?~~ **Per bucket** (confirmed 2026-12-01), so a new bucket helps.
+- **Who creates the bucket?** llogr's credentials can't (`CreateBucket` → AccessDenied). It also needs CORS for presigned media uploads, like the old one.
+- **Optional:** read access for the new credentials on the old bucket would allow server-side media copy. Not required.
+
+**Until the new ingest ships**, production is unblocked by giving the service the new bucket's credentials (`s3.bucket` + credentials only). New batches then land in the new bucket in the legacy layout under `{key_prefix}/`. Data older than the switch is invisible in llogr and databridge until the migration has run; nothing is lost. The migration then reads `{key_prefix}/` from **both** buckets: through `s3.legacy` for the old bucket, and through `s3` for the batches written to the new bucket after the switch.
+
+### Sharded migration (Indexed Job)
+
+At production scale (4.5M batches, 2.26M media objects, ~3 days at one pod's ~42 requests/s), the migration runs as a **one-time Kubernetes Job** with several pods in parallel, separate from the daily CronJob.
+
+**1. Index pass (one pod, `llogr migrate index`):**
+- Lists the old bucket's `{key_prefix}/` once (45 min on production). It also lists `{key_prefix}/` in the new bucket, for batches written there in the legacy layout after the bucket switch.
+- Writes `_control/migration/index/dt=D.jsonl` (bucket, key, size, ts) per day, plus `_control/migration/index/media-K.jsonl` for media pairs split by owner.
+- Writes the **shard plan** `_control/migration/plan.json`: contiguous day ranges with roughly equal batch counts (e.g. 6 shards of ~750k batches), plus media shards. Splitting by month would be uneven: September alone is about a third of all batches.
+- Records the **cutover day**, the last day the migration owns. Days after it belong to the daily CronJob, so the two never touch the same day.
+
+**2. Indexed Job (`llogr migrate run`):** `completionMode: Indexed`, `completions` = number of shards, `parallelism` as many as OBS allows, `backoffLimitPerIndex` so a failed shard retries alone (needs a recent Kubernetes; check the OpenShift version).
+- Each pod reads `JOB_COMPLETION_INDEX`, looks up its shard in the plan, and processes only those days (or those media owners), reading keys from the index instead of listing.
+- **Per-shard lock** `_control/migration/shard-K/_LOCK` (best-effort, as OBS has no atomic PUT). The plan guarantees that no two shards share a day.
+- **Idempotent:** days with `_SUCCESS` are skipped, so a retried or restarted shard continues where it stopped. Media pairs already present in the new bucket with the same size are skipped.
+- Each pod has its own DuckDB memory limit and temp volume, sized for its largest owner-day (several GB on the biggest days; parts are size-capped).
+- Progress per shard (days done, batches, bytes) goes to `_control/migration/shard-K/progress.json` and to metrics.
+
+**3. Finish (one pod, `llogr migrate finish`):** after all shards succeed, it checks that every day in the plan has `_SUCCESS`. It then closes the historical months (`billing/monthly`) and writes `_control/migration/_DONE`. Months are closed here rather than inside the shards, so no two pods race to close the same month.
+
+**4. Purge (after sign-off):** with `LLOGR_MIGRATION_PURGE_LEGACY=true`, the same Indexed Job shape deletes the legacy keys listed in manifests, one shard per day range. At ~950 keys/s per pod for batch deletes, ~10M keys take about 3 h in one pod.
+
+**Does parallelism help?** Only if the ~42 requests/s limit comes from the pod (CPU, connection pool), not from OBS. Check by running `obs_ops_probe.py --timing --parallel 16` in **two pods at the same time** on the new bucket. If each pod still gets ~42/s, the migration scales with the number of pods: 6 pods bring ~3 days down to about 12 h. If the two pods share 42/s, OBS is the limit, and the plan uses fewer shards with no loss.
+
 ## Compaction time estimate
 
-An estimate from the `lt-tagme` measurements, not a timed run:
-- Listing ran at about 1,000 objects/s (70k objects in 66 s).
-- A GET took about 130 ms one at a time (200 batches in 30 s).
-- An average legacy batch is about 170 KB, and the largest owner-day is about 370 MB of JSON.
+Measured on `lt-tagme` with `scripts/obs_ops_probe.py --timing` (2026-12-01, 64 objects of 170 KB, the average legacy batch size):
 
-`CopyObject` time and the speed-up from parallel requests are **assumed** (copy ≈ GET, 16 threads). `scripts/obs_ops_probe.py --timing` measures both and prints the migration estimate for a given environment.
+| Operation | 1 thread | 16 threads |
+|---|---|---|
+| GET | p50 22 ms, p95 100 ms → **23 obj/s** | p50 298 ms, p95 811 ms → **42 obj/s** |
+| CopyObject | p50 30 ms, p95 143 ms → **21 obj/s** | p50 195 ms, p95 707 ms → **43 obj/s** |
+| DeleteObjects | 128 keys in 0.13 s → ~950 obj/s | |
 
-**Daily run:**
+- **Parallel requests help only about 2×.** Throughput tops out at ~42 obj/s for both GET and the server-side copy, while latency grows ~10×, so the limit is a request rate (OBS throttling or the pod's CPU limit), not bandwidth. Compaction uses **4–8 threads**; more only adds latency.
+- **Batch delete is cheap:** a 1,000-key `DeleteObjects` takes about 1 s.
+- Other inputs: a full LIST runs at ~1,000 objects/s, and the largest owner-day is ~370 MB of JSON.
+
+**Daily run** (at ~42 obj/s):
 
 | Step | Typical day (~220 files) | Peak day (~2,800 files) |
 |---|---|---|
 | List the day folder | <1 s | ~3 s |
-| Read the files (16 in parallel) | ~2 s | ~25 s |
+| Read the files | ~5 s | ~70 s |
 | DuckDB: dedup, sort, write Parquet (~40 MB / ~400 MB) | ~5 s | ~30–60 s |
 | Verify, billing file, manifest, `_SUCCESS` | ~2 s | ~5 s |
-| Move originals to trash (copy, then batch delete) | ~3 s | ~30 s |
-| **Total** | **~15–30 s** | **~2–3 min** |
+| Move originals to trash (copy, then batch delete) | ~5 s | ~70 s |
+| **Total** | **~20 s** | **~3–4 min** |
 
-Even one request at a time, a peak day takes about 10–12 minutes.
+**Migration of the `lt-tagme` backlog** (one time; S3 time as printed by the probe, plus DuckDB):
 
-**Migration of the `lt-tagme` backlog (one time):**
+| Work | Objects | Time |
+|---|---|---|
+| Read legacy batches | 32,341 (5.5 GB) | ~13 min |
+| DuckDB processing of 108 days | 5.5 GB JSON | ~5–10 min |
+| Move batches to trash | 32,341 copies + batch deletes | ~13 min |
+| Delete pointers | 11,686 (12 batch deletes) | ~15 s |
+| Copy media, check it, move originals to trash | 26,039 objects × ~3 operations | ~30 min |
+| **Total** | | **~1–1¼ h** (about 2 h one at a time) |
 
-| Work | Objects | 1 at a time | 16 in parallel |
-|---|---|---|---|
-| Read legacy batches | 32,341 (5.5 GB) | ~70 min | ~5–8 min |
-| DuckDB processing of 108 days | 5.5 GB JSON | ~5–10 min | same |
-| Move batches to trash | 32,341 copies + deletes | ~60–80 min | ~5–8 min |
-| Delete pointers | 11,686 (12 batch deletes) | ~10 s | ~10 s |
-| Copy media, check it, move originals to trash | 26,039 objects, about 3 operations each | ~2.5 h | ~10–15 min |
-| **Total** | | **~4–5 h** | **~20–40 min** |
-
-- The migration runs in chunks (`max_days_per_run`, e.g. 15–30 days) so each run stays within `activeDeadlineSeconds`.
-- The trash purge 7 days later is about 60 batch-delete calls, which takes seconds.
-- Production gets its own estimate: run `storage_probe.py count` there, then `obs_ops_probe.py --timing` with those counts.
+- The migration runs in chunks (`max_days_per_run`, e.g. 30 days) so each run stays within `activeDeadlineSeconds` (e.g. 1 h). Four runs cover 108 days. Media can be copied in its own run.
+- The trash purge 7 days later is about 60 batch-delete calls, about a minute.
+- **Production gets its own estimate:** run `storage_probe.py count` there, then `obs_ops_probe.py --timing --est-batches … --est-pointers … --est-media …` with those counts.
 
 ## Object count and request cost
 
@@ -456,6 +524,45 @@ Even one request at a time, a peak day takes about 10–12 minutes.
 - **Most traffic has no session, and that's real.** `duckdb --sessions 200` found no `fb-*` batches, so Langfuse-protocol clients always send `X-Session-Id`. The sessionless batches are OTEL ingest (`routes/otel.py`, header default `none`) whose spans carry no `session.id`, ADK `session_id` or `gen_ai.conversation.id`. So billing drill-down supports `trace_id`. The long-term fix is client side: OTEL agents setting `session.id`.
 - **OBS checks:** DuckDB `httpfs` works (DuckDB 1.5.3, `url_style=path`, `ssl=true`). Parquet range reads work: a `session_id` filter on a 4.1 MB, 20-row-group file fetched **204 KB in 2 ranged GETs (0.16 s)**, against 0.90 s for a full scan. `CreateBucket` / `ListBuckets` are denied.
 
+## Measured: production bucket `p-tagme-x`, prefix `p-tagme-x-ailogs/` (2026-12-01, `storage_probe.py count`)
+
+| Kind | Objects | Size |
+|---|---|---|
+| Batches | 4,513,320 | 616.1 GB |
+| — of which `trace_type` contains `/` (invisible to list/search) | **3,064,160 (68 %)** | |
+| `.sessions` pointers | 3,206,620 | 671.9 MB |
+| Media | 2,263,884 | 86.5 GB |
+| **Total** | **9,983,824** | **~703 GB** |
+
+- **163 days, 2026-04-02 … 2026-09-30.** **No batch is dated after 2026-09-30**, which matches the bucket running out of quota then: production S3 has had no new logs for two months. ClickHouse keeps 90 days, so its October data starts expiring around **2026-12-29**.
+- 523 owners over all time; 40–60 on a working day.
+- Batches per day: 27,689 on average, **61,372 over the last 7 days**. The peak was 160,111 (2026-09-15, 19.7 GB); the largest day by size was 21.6 GB (2026-09-16).
+- Average batch: 143 KB. 533,239 batches have the `none` session (OTEL without session attributes); none have `fb-*`.
+- A full LIST took **2,689 s (45 min)** at ~3,700 objects/s.
+- After compaction: ~4,850 objects (one Parquet file per owner-day plus billing and control files).
+
+### What production's scale changes
+
+Timings below use the `lt-tagme` rates (~42 requests/s for GET or copy, ~950 keys/s for batch delete). Production's own rates are still to be measured on the new bucket.
+
+**Migration (one time, old bucket → new bucket):**
+
+| Work | Requests | Time at ~42/s |
+|---|---|---|
+| Read legacy batches (616 GB) | 4.5M GET | ~30 h |
+| Copy media (86.5 GB): GET old + PUT new | 4.5M | ~30 h |
+| DuckDB processing of 616 GB JSON | | ~3–6 h |
+| Delete legacy keys after sign-off (batches, pointers, media) | ~10M keys | ~3 h |
+| **Total** | | **~2.5–3 days of continuous running** |
+
+The batch backlog and the media copy run as shards of one Indexed Job ([Sharded migration](#sharded-migration-indexed-job)). If the request limit is per pod rather than per bucket, N pods take about 1/N of the time.
+
+**Changes to the design that follow from this:**
+1. **List the legacy bucket once.** A full LIST takes 45 min, and legacy keys have no date in their path. So the migration starts with one listing pass that writes a key index per day (key, size, ts) into the new bucket (`_control/migration/index/dt=D.jsonl`). Each run then reads the index instead of listing again. See [Sharded migration](#sharded-migration-indexed-job).
+2. **Split large owner-days.** A day can hold 21.6 GB, and one owner can have several GB of it. Compaction writes an owner-day as several parts with a size cap (`part-N` of at most ~1 GB). DuckDB gets a memory limit and spills to its temp volume. Parts are numbered within a run, and the manifest lists them all.
+3. **Ingest buffering moves into v1.** At 61k requests a day (peak 160k), the daily run would have to read and move 61k–160k small files: ~25–65 min of GETs plus the same again for the move to trash. Buffering on each replica (one `b-*` file per replica every N seconds or M MB) cuts that to a few thousand files a day. It also shrinks the incremental billing cache and the object count.
+4. **Daily run time** with buffering: a few minutes. Without it: about 1 h on a typical day and up to 2–3 h at the peak. That still fits a daily window, but leaves little margin.
+
 ## Open questions / to verify
 
 Decided (kept for the record):
@@ -477,4 +584,9 @@ To verify on OBS (scripts in `scripts/`):
    - Use the fixed schema (`read_json(columns=…)`) instead of `read_json_auto`, which skips type inference and should cut most of the cost. pyarrow (not installed today) is the fallback if latency matters later.
 3. ~~**Legacy key timestamps**~~ (`legacy_ts_check.py`, 2026-12-01): across all 32,341 legacy batch keys, OBS `LastModified` − key `ts` is min 0.2 s, p50 1.4 s, p99 3.3 s, max 7.9 s. No replica clock ran ahead, and no batch would change day or month. **The key `ts` is reliable** as `ingested_at` and for assigning legacy batches to days.
 
-All open questions are now closed.
+Open (2026-12-01, production bucket out of quota):
+1. ~~**Quota scope**~~: per bucket. The service gets new credentials for the new bucket; the CronJob also gets the legacy credentials.
+2. **New bucket:** its name, who creates it, CORS.
+3. ~~**Production counts**~~: measured (see above). **Production timing** is still to do: `obs_ops_probe.py --timing --parallel 4/8/32` on the new bucket, with `--est-batches 4513320 --est-pointers 3206620 --est-media 2263884`, watching the pod's CPU to see whether the ~42/s limit comes from OBS or from the pod.
+4. **The October–November gap:** S3 has no logs after 2026-09-30. Should those two months be recovered from ClickHouse (event rows, cost) into the new store before they expire around 2026-12-29? And does anything bill from them?
+5. **Ingest buffering parameters:** flush interval and size (e.g. 30 s / 32 MB), and how ingest acknowledges buffered events.
