@@ -5,8 +5,9 @@ import structlog
 
 from llogr.auth import AuthContext
 from llogr.config import get_settings
-from llogr.metrics import EVENTS_INGESTED
+from llogr.metrics import EVENTS_INGESTED, S3_QUOTA_EXCEEDED
 from llogr.models import IngestionEvent
+from llogr.s3_errors import S3_QUOTA_FAILURE, is_quota_exceeded, s3_error_code
 
 logger = structlog.get_logger(__name__)
 
@@ -111,9 +112,14 @@ async def ingest(
             key = await save_batch_to_s3(batch, auth, settings, session_id=session_id, request_id=request_id, input_hash=input_hash)
             stored_to.append("s3")
             logger.info("stored_to_s3", **{"aws.s3.key": key})
-        except Exception:
-            logger.exception("store_s3_failed")
-            failed.append("s3")
+        except Exception as exc:
+            if is_quota_exceeded(exc):
+                S3_QUOTA_EXCEEDED.labels(operation="ingest").inc()
+                logger.warning("store_s3_quota_exceeded", error_code=s3_error_code(exc), event_count=len(batch))
+                failed.append(S3_QUOTA_FAILURE)
+            else:
+                logger.exception("store_s3_failed")
+                failed.append("s3")
 
     if "clickhouse" in backends and settings.clickhouse.url:
         try:
