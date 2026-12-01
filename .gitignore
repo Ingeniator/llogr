@@ -6,3 +6,7 @@ dist/
 .pytest_cache/
 .ruff_cache/
 perf/report/
+
+# logwarden (CI captures and reports)
+logs.jsonl
+logwarden.report/

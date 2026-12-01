@@ -86,10 +86,16 @@ async def send_to_clickstream(
             except Exception:
                 if attempt < max_retries - 1:
                     delay = 0.5 * (2 ** attempt)
-                    logger.warning("clickstream_forward_retry", target=cfg.name or cfg.api_url, attempt=attempt + 1, delay=delay)
+                    logger.warning(
+                        "clickstream_forward_retry",
+                        exc_info=True,
+                        clickstream_target=cfg.name or cfg.api_url,
+                        retry_attempt=attempt + 1,
+                        retry_delay_s=delay,
+                    )
                     await asyncio.sleep(delay)
                 else:
                     CLICKSTREAM_FORWARD_ERRORS.inc()
                     raise
 
-    logger.info("forwarded_to_clickstream", target=cfg.name or cfg.api_url, events=len(amplitude_events))
+    logger.info("forwarded_to_clickstream", clickstream_target=cfg.name or cfg.api_url, event_count=len(amplitude_events))

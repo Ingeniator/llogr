@@ -105,9 +105,9 @@ async def ensure_table(settings: Settings) -> None:
                 params={**_ch_params(cfg), "query": sql},
             )
             resp.raise_for_status()
-        logger.info("clickhouse_table_ready", table=f"{cfg.database}.{cfg.table}")
+        logger.info("clickhouse_table_ready", **{"db.namespace": cfg.database, "db.collection.name": cfg.table})
     except Exception as e:
-        logger.error("clickhouse_ensure_table_failed", error=str(e))
+        logger.error("clickhouse_ensure_table_failed", exc_info=e)
         return
 
     # Apply any column additions that don't exist yet (idempotent).
@@ -121,7 +121,7 @@ async def ensure_table(settings: Settings) -> None:
                 resp = await client.post(_ch_url(cfg), params={**_ch_params(cfg), "query": alter})
                 resp.raise_for_status()
             except Exception as e:
-                logger.error("clickhouse_migration_failed", column=col_name, error=str(e))
+                logger.error("clickhouse_migration_failed", exc_info=e, column_name=col_name)
 
 
 # ---------------------------------------------------------------------------
@@ -356,10 +356,10 @@ async def insert_events(
         except Exception as e:
             if attempt < max_retries - 1:
                 delay = 0.5 * (2 ** attempt)
-                logger.warning("clickhouse_insert_retry", attempt=attempt + 1, delay=delay, error=str(e))
+                logger.warning("clickhouse_insert_retry", exc_info=e, retry_attempt=attempt + 1, retry_delay_s=delay)
                 await asyncio.sleep(delay)
             else:
-                logger.error("clickhouse_insert_failed", error=str(e))
+                logger.error("clickhouse_insert_failed", exc_info=e)
 
 
 async def search_logs_ch(
@@ -456,7 +456,7 @@ async def search_logs_ch(
             })
         return results
     except Exception as e:
-        logger.error("clickhouse_search_failed", error=str(e))
+        logger.error("clickhouse_search_failed", exc_info=e)
         return []
 
 
@@ -518,7 +518,7 @@ async def export_generations_ch(
                     if line.strip():
                         yield line + "\n"
     except Exception as e:
-        logger.error("clickhouse_export_failed", error=str(e))
+        logger.error("clickhouse_export_failed", exc_info=e)
 
 
 async def get_billing_summary_ch(
@@ -663,7 +663,7 @@ async def get_billing_summary_ch(
         return {"groups": groups, "users": users, "has_more": has_more, "current_user": current_user}
 
     except Exception as exc:
-        logger.error("clickhouse_billing_summary_failed", error=str(exc))
+        logger.error("clickhouse_billing_summary_failed", exc_info=exc)
         return {"groups": [], "users": [], "has_more": False, "current_user": None}
 
 
@@ -729,7 +729,7 @@ async def list_sessions_ch(
             data = resp.json()
         return {"sessions": data.get("data", [])}
     except Exception as e:
-        logger.error("clickhouse_list_sessions_failed", error=str(e))
+        logger.error("clickhouse_list_sessions_failed", exc_info=e)
         return {"sessions": []}
 
 
@@ -796,7 +796,7 @@ async def get_session_traces_ch(
             })
         return results
     except Exception as e:
-        logger.error("clickhouse_session_traces_failed", error=str(e))
+        logger.error("clickhouse_session_traces_failed", exc_info=e)
         return []
 
 
@@ -885,7 +885,7 @@ async def list_traces_ch(
             })
         return results
     except Exception as e:
-        logger.error("clickhouse_list_traces_failed", error=str(e))
+        logger.error("clickhouse_list_traces_failed", exc_info=e)
         return []
 
 
@@ -940,5 +940,5 @@ async def list_agent_names_ch(
             data = resp.json()
         return [row["name"] for row in data.get("data", []) if row.get("name")]
     except Exception as e:
-        logger.error("clickhouse_list_agent_names_failed", error=str(e))
+        logger.error("clickhouse_list_agent_names_failed", exc_info=e)
         return []

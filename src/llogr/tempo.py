@@ -155,10 +155,10 @@ async def send_to_tempo(events: list[IngestionEvent], cfg: TempoConfig) -> None:
             except Exception:
                 if attempt < max_retries - 1:
                     delay = 0.5 * (2 ** attempt)
-                    logger.warning("tempo_forward_retry", attempt=attempt + 1, delay=delay)
+                    logger.warning("tempo_forward_retry", exc_info=True, retry_attempt=attempt + 1, retry_delay_s=delay)
                     await asyncio.sleep(delay)
                 else:
                     TEMPO_FORWARD_ERRORS.inc()
                     raise
 
-    logger.info("forwarded_to_tempo", events=len(spans))
+    logger.info("forwarded_to_tempo", span_count=len(spans))
