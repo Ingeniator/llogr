@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 from contextlib import asynccontextmanager, contextmanager
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -71,9 +72,7 @@ def _make_s3_client(pointer_keys: list[str], key_bodies: dict[str, bytes]) -> Ma
         yield {"Contents": [{"Key": k} for k in matching]}
 
     mock_paginator = MagicMock()
-    mock_paginator.paginate = MagicMock(return_value=_AsyncIter([
-        {"Contents": [{"Key": k} for k in pointer_keys]}
-    ]))
+    mock_paginator.paginate = _paginate
 
     mock_client = AsyncMock()
     mock_client.get_object = _get_object
@@ -200,6 +199,67 @@ async def test_s3_session_traces_empty_when_no_pointers(auth, settings_s3_only):
         traces = await get_session_traces_s3("sess-abc", auth, settings_s3_only)
 
     assert traces == []
+
+
+@pytest.mark.asyncio
+async def test_s3_session_traces_org_admin_sees_sibling_project(settings_s3_only):
+    """Org admin querying under tenant/project-a must also find a session ingested
+    under a sibling tenant/project-b — the tight per-project prefix used for
+    regular callers would miss it entirely."""
+    auth = AuthContext(public_key="tenant/project-a", secret_key="", is_org_admin=True)
+    sibling_pointer = "tenant/project-b/.sessions/sess-abc/aabb1122"
+    sibling_main_key = "tenant/project-b/sess-abc_tr-1_chat_abc12345_20260101T000000Z_aabbccdd.jsonl"
+    decoy_pointer = "tenant/project-b/.sessions/other-session/ffee5566"
+
+    mock_session = _make_s3_client(
+        pointer_keys=[sibling_pointer, decoy_pointer],
+        key_bodies={
+            sibling_pointer: sibling_main_key.encode(),
+            sibling_main_key: _jsonl(GEN_EVENT),
+        },
+    )
+
+    with patch("llogr.s3.aioboto3.Session", return_value=mock_session):
+        traces = await get_session_traces_s3("sess-abc", auth, settings_s3_only, is_org_admin=True)
+
+    assert len(traces) == 1
+    assert traces[0]["event_id"] == "evt-1"
+
+
+@pytest.mark.asyncio
+async def test_s3_session_traces_org_admin_does_not_see_other_tenant(settings_s3_only):
+    """Org admin scope is bounded to their own tenant — a session under a
+    different tenant must not leak in even though it's returned by the mock."""
+    auth = AuthContext(public_key="tenant-a/project-a", secret_key="", is_org_admin=True)
+    other_tenant_pointer = "tenant-b/project-x/.sessions/sess-abc/aabb1122"
+
+    mock_session = _make_s3_client(
+        pointer_keys=[other_tenant_pointer],
+        key_bodies={other_tenant_pointer: b"tenant-b/project-x/should-not-be-fetched.jsonl"},
+    )
+
+    with patch("llogr.s3.aioboto3.Session", return_value=mock_session):
+        traces = await get_session_traces_s3("sess-abc", auth, settings_s3_only, is_org_admin=True)
+
+    assert traces == []
+
+
+@pytest.mark.asyncio
+async def test_s3_session_traces_super_admin_sees_any_project(settings_s3_only):
+    auth = AuthContext(public_key="tenant/project-a", secret_key="", is_super_admin=True)
+    other_pointer = "other-tenant/other-project/.sessions/sess-abc/aabb1122"
+    other_main_key = "other-tenant/other-project/sess-abc_tr-1_chat_abc12345_20260101T000000Z_aabbccdd.jsonl"
+
+    mock_session = _make_s3_client(
+        pointer_keys=[other_pointer],
+        key_bodies={other_pointer: other_main_key.encode(), other_main_key: _jsonl(GEN_EVENT)},
+    )
+
+    with patch("llogr.s3.aioboto3.Session", return_value=mock_session):
+        traces = await get_session_traces_s3("sess-abc", auth, settings_s3_only, is_super_admin=True)
+
+    assert len(traces) == 1
+    assert traces[0]["event_id"] == "evt-1"
 
 
 @pytest.mark.asyncio
@@ -441,4 +501,115 @@ def test_route_response_shape(client, auth_headers):
 
 def test_route_requires_auth(client):
     resp = client.get("/api/public/sessions/sess-abc")
+    assert resp.status_code in (401, 403)
+
+
+# ---------------------------------------------------------------------------
+# GET /api/public/traces — agent_name / session_id filtering
+# ---------------------------------------------------------------------------
+
+def test_traces_route_requires_agent_name_or_session_id(client, auth_headers):
+    settings = Settings(s3=_S3_CFG, clickhouse=ClickHouseConfig(url="http://ch:8123"))
+    with _override_settings(settings):
+        resp = client.get("/api/public/traces", headers=auth_headers)
+    assert resp.status_code == 400
+
+
+def test_traces_route_requires_clickhouse(client, auth_headers):
+    settings = Settings(s3=_S3_CFG)
+    with _override_settings(settings):
+        resp = client.get("/api/public/traces?agent_name=my-agent", headers=auth_headers)
+    assert resp.status_code == 503
+
+
+def test_traces_route_filters_by_agent_name(client, auth_headers):
+    settings = Settings(s3=_S3_CFG, clickhouse=ClickHouseConfig(url="http://ch:8123"))
+    traces = [{"event_id": "e1", "event_type": "generation-create", "timestamp": "t",
+               "project_id": "pk-test", "model": "m", "name": "my-agent",
+               "session_id": "s", "trace_id": "t", "body": {}}]
+
+    with _override_settings(settings):
+        with patch("llogr.clickhouse.list_traces_ch", new=AsyncMock(return_value=traces)) as mock_fn:
+            resp = client.get("/api/public/traces?agent_name=my-agent", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["agent_name"] == "my-agent"
+    assert data["traces"][0]["event_id"] == "e1"
+    assert mock_fn.call_args.kwargs["agent_name"] == "my-agent"
+    assert mock_fn.call_args.kwargs["session_id"] is None
+
+
+def test_traces_route_filters_by_session_id(client, auth_headers):
+    settings = Settings(s3=_S3_CFG, clickhouse=ClickHouseConfig(url="http://ch:8123"))
+    traces = [{"event_id": "e2", "event_type": "span-create", "timestamp": "t",
+               "project_id": "pk-test", "model": "", "name": "",
+               "session_id": "sess-abc", "trace_id": "t", "body": {}}]
+
+    with _override_settings(settings):
+        with patch("llogr.clickhouse.list_traces_ch", new=AsyncMock(return_value=traces)) as mock_fn:
+            resp = client.get("/api/public/traces?session_id=sess-abc", headers=auth_headers)
+
+    assert resp.status_code == 200
+    assert resp.json()["session_id"] == "sess-abc"
+    assert mock_fn.call_args.kwargs["session_id"] == "sess-abc"
+
+
+def test_traces_route_combines_agent_name_and_session_id(client, auth_headers):
+    settings = Settings(s3=_S3_CFG, clickhouse=ClickHouseConfig(url="http://ch:8123"))
+
+    with _override_settings(settings):
+        with patch("llogr.clickhouse.list_traces_ch", new=AsyncMock(return_value=[])) as mock_fn:
+            resp = client.get(
+                "/api/public/traces?agent_name=my-agent&session_id=sess-abc",
+                headers=auth_headers,
+            )
+
+    assert resp.status_code == 200
+    assert mock_fn.call_args.kwargs["agent_name"] == "my-agent"
+    assert mock_fn.call_args.kwargs["session_id"] == "sess-abc"
+
+
+def test_traces_route_requires_auth(client):
+    resp = client.get("/api/public/traces?agent_name=my-agent")
+    assert resp.status_code in (401, 403)
+
+
+# ---------------------------------------------------------------------------
+# GET /api/public/agents — Jaeger-style service list
+# ---------------------------------------------------------------------------
+
+def test_agents_route_requires_clickhouse(client, auth_headers):
+    settings = Settings(s3=_S3_CFG)
+    with _override_settings(settings):
+        resp = client.get("/api/public/agents", headers=auth_headers)
+    assert resp.status_code == 503
+
+
+def test_agents_route_response_shape(client, auth_headers):
+    settings = Settings(s3=_S3_CFG, clickhouse=ClickHouseConfig(url="http://ch:8123"))
+
+    with _override_settings(settings):
+        with patch("llogr.clickhouse.list_agent_names_ch", new=AsyncMock(return_value=["agent-a", "agent-b"])):
+            resp = client.get("/api/public/agents", headers=auth_headers)
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data == {"data": ["agent-a", "agent-b"], "total": 2, "limit": 0, "offset": 0, "errors": None}
+
+
+def test_agents_route_defaults_to_7_day_lookback(client, auth_headers):
+    settings = Settings(s3=_S3_CFG, clickhouse=ClickHouseConfig(url="http://ch:8123"))
+
+    with _override_settings(settings):
+        with patch("llogr.clickhouse.list_agent_names_ch", new=AsyncMock(return_value=[])) as mock_fn:
+            resp = client.get("/api/public/agents", headers=auth_headers)
+
+    assert resp.status_code == 200
+    kwargs = mock_fn.call_args.kwargs
+    assert (kwargs["end"] - kwargs["start"]) == timedelta(days=7)
+
+
+def test_agents_route_requires_auth(client):
+    resp = client.get("/api/public/agents")
     assert resp.status_code in (401, 403)

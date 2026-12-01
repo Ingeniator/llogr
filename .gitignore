@@ -3,7 +3,6 @@ __pycache__/
 .pytest_cache
 *.py[oc]
 build/
-build/
 .vscode/
 dist/
 wheels/
@@ -11,3 +10,9 @@ wheels/
 
 # Virtual environments
 .venv
+.ruff_cache/
+perf/report/
+
+# logwarden (CI captures and reports)
+logs.jsonl
+logwarden.report/

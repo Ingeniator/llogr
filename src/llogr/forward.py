@@ -34,6 +34,9 @@ async def forward_batch(
         async with httpx.AsyncClient(timeout=target.timeout) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code >= 500:
-                logger.warning("forward_batch_server_error", url=url, status=resp.status_code)
+                logger.warning(
+                    "forward_batch_server_error",
+                    **{"url.full": url, "http.response.status_code": resp.status_code},
+                )
     except Exception as exc:
-        logger.warning("forward_batch_failed", url=url, error=str(exc))
+        logger.warning("forward_batch_failed", exc_info=exc, **{"url.full": url})

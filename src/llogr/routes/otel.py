@@ -27,6 +27,10 @@ router = APIRouter()
 # Langfuse OTEL attribute keys
 _LF = "langfuse.observation."
 _LF_TRACE = "langfuse.trace."
+# Set by the Langfuse SDK on root-level spans that were stitched onto a
+# NonRecordingSpan to pin a specific trace_id — that placeholder parent is
+# never itself exported, so its span_id must not be used as parentObservationId.
+_LF_AS_ROOT = "langfuse.internal.as_root"
 
 # OTel GenAI semantic-convention attribute keys (Google ADK and other
 # GenAI-instrumented SDKs) — see https://opentelemetry.io/docs/specs/semconv/gen-ai/
@@ -35,8 +39,15 @@ _ADK = "gcp.vertex.agent."
 
 # gen_ai.* / gcp.vertex.agent.* keys already promoted to a dedicated body
 # field — excluded from body["metadata"] so they aren't duplicated.
+#
+# Keys are dotted (`gen_ai.operation.name`, `gen_ai.agent.name`,
+# `gen_ai.tool.name`), matching the literal values of the GEN_AI_* constants
+# in opentelemetry.semconv._incubating.attributes.gen_ai_attributes — which is
+# what Google ADK's tracing.py actually imports and sets. An earlier version
+# of this module used underscored keys (`gen_ai.operation_name` etc.), which
+# never matched real ADK spans.
 _GENAI_PROMOTED_KEYS = {
-    _GENAI + "operation_name",
+    _GENAI + "operation.name",
     _GENAI + "system",
     _GENAI + "request.model",
     _GENAI + "request.top_p",
@@ -44,8 +55,9 @@ _GENAI_PROMOTED_KEYS = {
     _GENAI + "response.finish_reasons",
     _GENAI + "usage.input_tokens",
     _GENAI + "usage.output_tokens",
-    _GENAI + "tool_name",
-    _GENAI + "agent_name",
+    _GENAI + "tool.name",
+    _GENAI + "agent.name",
+    _GENAI + "conversation.id",
     _ADK + "llm_request",
     _ADK + "llm_response",
     _ADK + "tool_call_args",
@@ -73,11 +85,11 @@ def _flatten_scalar(v) -> str | None:
     return None
 
 
-def _span_attrs(span) -> dict[str, str]:
-    """Flatten protobuf KeyValue list into a plain dict. Array values (e.g.
+def _flatten_attrs(attrs) -> dict[str, str]:
+    """Flatten a protobuf KeyValue list into a plain dict. Array values (e.g.
     ADK's gen_ai.response.finish_reasons) are JSON-encoded."""
     out: dict[str, str] = {}
-    for kv in span.attributes:
+    for kv in attrs:
         key = kv.key
         v = kv.value
         if v.HasField("array_value"):
@@ -88,6 +100,11 @@ def _span_attrs(span) -> dict[str, str]:
         if scalar is not None:
             out[key] = scalar
     return out
+
+
+def _span_attrs(span) -> dict[str, str]:
+    """Flatten a span's own attributes (not the resource's) into a plain dict."""
+    return _flatten_attrs(span.attributes)
 
 
 def _try_json(val: str | None):
@@ -113,15 +130,35 @@ def _collect_metadata(attrs: dict[str, str], prefix: str) -> dict | None:
 
 
 def _is_genai_dialect(attrs: dict[str, str]) -> bool:
-    """True if a span carries OTel GenAI semantic-convention attributes (e.g. Google ADK)."""
-    return (_GENAI + "operation_name") in attrs or (_GENAI + "system") in attrs
+    """True if a span carries OTel GenAI semantic-convention attributes (e.g. Google ADK).
+
+    `gen_ai.system` is the more reliable of the two signals: ADK's own
+    `call_llm` span never sets `gen_ai.operation.name` at all (only its
+    `invoke_agent` / `execute_tool` spans do), but every ADK-instrumented span
+    sets `gen_ai.system`.
+    """
+    return (_GENAI + "operation.name") in attrs or (_GENAI + "system") in attrs
 
 
-def _span_to_event(span, attrs: dict[str, str]) -> IngestionEvent:
-    """Convert a single OTLP span to an IngestionEvent, dispatching on attribute dialect."""
+def _span_to_event(span, attrs: dict[str, str], service_name: str | None = None) -> IngestionEvent:
+    """Convert a single OTLP span to an IngestionEvent, dispatching on attribute dialect.
+
+    `service_name` is the resource-level `service.name` attribute (set once per
+    exporter, e.g. via `OTEL_SERVICE_NAME`) — it's a process-wide identity (e.g.
+    the proxy service itself), not a per-request one. When a per-span
+    `agent_name` was already resolved into `metadata.agent_name` (the Langfuse
+    dialect path — see langfuse_tracing.py's `metadata["agent_name"]`), that
+    more specific signal wins; `service_name` only fills in as a fallback when
+    no agent_name is known.
+    """
     if _is_genai_dialect(attrs):
-        return _span_to_event_genai(span, attrs)
-    return _span_to_event_langfuse(span, attrs)
+        event = _span_to_event_genai(span, attrs)
+    else:
+        event = _span_to_event_langfuse(span, attrs)
+    has_agent_name = bool((event.body.get("metadata") or {}).get("agent_name"))
+    if service_name and not has_agent_name:
+        event.body["name"] = service_name
+    return event
 
 
 def _span_to_event_langfuse(span, attrs: dict[str, str]) -> IngestionEvent:
@@ -180,8 +217,10 @@ def _span_to_event_langfuse(span, attrs: dict[str, str]) -> IngestionEvent:
     body["statusMessage"] = attrs.get(_LF + "status_message")
     body["version"] = attrs.get("langfuse.version")
 
-    # parent span
-    if span.parent_span_id and span.parent_span_id != b"":
+    # parent span — skip it for spans explicitly marked as trace roots, whose
+    # parent_span_id points at a NonRecordingSpan placeholder that never arrives.
+    is_root = attrs.get(_LF_AS_ROOT) == "True"
+    if not is_root and span.parent_span_id and span.parent_span_id != b"":
         body["parentObservationId"] = span.parent_span_id.hex()
 
     # Strip None values
@@ -211,14 +250,14 @@ def _collect_genai_metadata(attrs: dict[str, str]) -> dict | None:
 
 def _span_to_event_genai(span, attrs: dict[str, str]) -> IngestionEvent:
     """Convert a single OTLP span with OTel GenAI attributes (e.g. Google ADK) to an IngestionEvent."""
-    operation = attrs.get(_GENAI + "operation_name", "")
+    operation = attrs.get(_GENAI + "operation.name", "")
     span_id = span.span_id.hex() if span.span_id else uuid.uuid4().hex
     trace_id = span.trace_id.hex() if span.trace_id else uuid.uuid4().hex
     timestamp = _ts_ns_to_iso(span.start_time_unix_nano) if span.start_time_unix_nano else datetime.now(timezone.utc).isoformat()
 
     name = (
-        attrs.get(_GENAI + "tool_name")
-        or attrs.get(_GENAI + "agent_name")
+        attrs.get(_GENAI + "tool.name")
+        or attrs.get(_GENAI + "agent.name")
         or span.name
         or "unknown"
     )
@@ -245,7 +284,13 @@ def _span_to_event_genai(span, attrs: dict[str, str]) -> IngestionEvent:
     )
     body["metadata"] = _collect_genai_metadata(attrs)
 
-    if operation == "generate_content":
+    # ADK's own `call_llm` span never sets `gen_ai.operation.name` at all —
+    # `gen_ai.request.model` is the reliable signal that this is a generation
+    # span there. Other GenAI-instrumented SDKs (e.g. direct Gemini API
+    # clients) do set `operation.name == "generate_content"`, so both are
+    # checked.
+    is_generation = operation == "generate_content" or (_GENAI + "request.model") in attrs
+    if is_generation:
         event_type = "generation-create"
         body["model"] = attrs.get(_GENAI + "request.model")
 
@@ -272,7 +317,10 @@ def _span_to_event_genai(span, attrs: dict[str, str]) -> IngestionEvent:
     else:
         event_type = "span-create"
 
-    body["sessionId"] = attrs.get(_ADK + "session_id")
+    # `gcp.vertex.agent.session_id` is set on ADK's call_llm/tool spans;
+    # `gen_ai.conversation.id` is set on its invoke_agent span, which carries
+    # no gcp.vertex.agent.* attributes at all.
+    body["sessionId"] = attrs.get(_ADK + "session_id") or attrs.get(_GENAI + "conversation.id")
     body["userId"] = attrs.get("user_id")
 
     # parent span
@@ -303,15 +351,17 @@ async def otel_ingest(
 
     events: list[IngestionEvent] = []
     for resource_spans in req.resource_spans:
+        resource_attrs = _flatten_attrs(resource_spans.resource.attributes)
+        service_name = resource_attrs.get("service.name")
         for scope_spans in resource_spans.scope_spans:
             for span in scope_spans.spans:
                 attrs = _span_attrs(span)
-                events.append(_span_to_event(span, attrs))
+                events.append(_span_to_event(span, attrs, service_name))
 
     if events:
         await ingest(events, auth, session_id=x_session_id, agent_name=x_agent_name)
 
-    logger.info("otel_ingest", spans=len(events))
+    logger.info("otel_ingest", span_count=len(events))
 
     resp = ExportTraceServiceResponse()
     return Response(

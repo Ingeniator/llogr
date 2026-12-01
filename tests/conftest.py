@@ -4,7 +4,11 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from llogr.logging_config import setup_logging
 from llogr.main import app
+
+# Same logging setup as entrypoint.py, so test logs match production (and logwarden can capture them).
+setup_logging()
 
 
 @pytest.fixture

@@ -60,15 +60,15 @@ async def ensure_bucket(settings: Settings) -> None:
             except client.exceptions.ClientError as e:
                 code = int(e.response["Error"].get("Code", 0))
                 if code == 403:
-                    logger.error("s3_bucket_access_denied", bucket=s3_cfg.bucket)
+                    logger.error("s3_bucket_access_denied", **{"aws.s3.bucket": s3_cfg.bucket, "error.type": "access_denied"})
                     return
                 if code == 404:
                     await client.create_bucket(Bucket=s3_cfg.bucket)
-                    logger.info("s3_bucket_created", bucket=s3_cfg.bucket)
+                    logger.info("s3_bucket_created", **{"aws.s3.bucket": s3_cfg.bucket})
                 else:
                     raise
     except Exception as e:
-        logger.error("s3_ensure_bucket_failed", bucket=s3_cfg.bucket, error=str(e))
+        logger.error("s3_ensure_bucket_failed", exc_info=e, **{"aws.s3.bucket": s3_cfg.bucket})
 
     if s3_cfg.cors_origins:
         try:
@@ -86,9 +86,9 @@ async def ensure_bucket(settings: Settings) -> None:
                         ]
                     },
                 )
-                logger.info("s3_cors_configured", bucket=s3_cfg.bucket, origins=s3_cfg.cors_origins)
+                logger.info("s3_cors_configured", cors_origins=s3_cfg.cors_origins, **{"aws.s3.bucket": s3_cfg.bucket})
         except Exception as e:
-            logger.error("s3_cors_failed", bucket=s3_cfg.bucket, error=str(e))
+            logger.error("s3_cors_failed", exc_info=e, **{"aws.s3.bucket": s3_cfg.bucket})
 
 S3_KEY_TS_FORMAT = "%Y%m%dT%H%M%SZ"
 
@@ -296,7 +296,7 @@ async def save_batch_to_s3(
             S3_SAVE_ERRORS.inc()
             raise
 
-    logger.info("saved_batch_to_s3", bucket=s3_cfg.bucket, key=key)
+    logger.info("saved_batch_to_s3", **{"aws.s3.bucket": s3_cfg.bucket, "aws.s3.key": key})
     return key
 
 
@@ -402,13 +402,30 @@ async def get_session_traces_s3(
     session_id: str,
     auth: AuthContext,
     settings: Settings,
+    is_org_admin: bool = False,
+    is_super_admin: bool = False,
 ) -> list[dict]:
     """Return all generation/span events for a single session via pointer index."""
     s3_cfg = settings.s3
 
-    pointer_prefix = f"{auth.public_key}/.sessions/{session_id}/"
+    if is_super_admin:
+        base_prefix = ""
+    elif is_org_admin and "/" in auth.public_key:
+        group = auth.public_key.split("/", 1)[0]
+        base_prefix = f"{group}/"
+    else:
+        base_prefix = f"{auth.public_key}/"
     if s3_cfg.key_prefix:
-        pointer_prefix = f"{s3_cfg.key_prefix.strip('/')}/{pointer_prefix}"
+        base_prefix = f"{s3_cfg.key_prefix.strip('/')}/{base_prefix}"
+
+    marker = f".sessions/{session_id}/"
+    # Tight scope: the pointer dir sits right under the project key, so list it
+    # directly. Broader (org/super admin) scope: the project segment between
+    # base_prefix and ".sessions/" is unknown, so list everything under
+    # base_prefix and filter for the marker (mirrors the cross-org listing
+    # pattern used elsewhere in this module via `_list_prefix`).
+    broad_scope = is_org_admin or is_super_admin
+    list_prefix = base_prefix if broad_scope else f"{base_prefix}{marker}"
 
     boto_session = aioboto3.Session(
         aws_access_key_id=s3_cfg.access_key_id,
@@ -419,9 +436,12 @@ async def get_session_traces_s3(
     async with boto_session.client("s3", endpoint_url=s3_cfg.endpoint, config=_s3_client_config(s3_cfg)) as client:
         paginator = client.get_paginator("list_objects_v2")
         pointer_keys: list[str] = []
-        async for page in paginator.paginate(Bucket=s3_cfg.bucket, Prefix=pointer_prefix):
+        async for page in paginator.paginate(Bucket=s3_cfg.bucket, Prefix=list_prefix):
             for obj in page.get("Contents", []):
-                pointer_keys.append(obj["Key"])
+                key = obj["Key"]
+                if broad_scope and marker not in key:
+                    continue
+                pointer_keys.append(key)
 
         main_keys: list[str] = []
         for pk in pointer_keys:
@@ -436,7 +456,7 @@ async def get_session_traces_s3(
                 resp = await client.get_object(Bucket=s3_cfg.bucket, Key=key)
                 raw = await resp["Body"].read()
             except Exception as exc:
-                logger.warning("s3_session_traces_fetch_failed", key=key, error=str(exc))
+                logger.warning("s3_session_traces_fetch_failed", exc_info=exc, **{"aws.s3.key": key})
                 continue
             for line in raw.decode().splitlines():
                 line = line.strip()

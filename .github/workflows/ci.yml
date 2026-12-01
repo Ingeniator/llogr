@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      # Every log line the tests produce is captured for the logwarden check below.
+      - run: uv run pytest
+        env:
+          LOGWARDEN_CAPTURE: logs.jsonl
+      # Checks the captured logs against the logwarden standard ([tool.logwarden] in pyproject.toml).
+      # Fails on violations; on pull requests the report compares with main's last run.
+      - uses: Ingeniator/logwarden@v0.10.2
+        if: ${{ !cancelled() }}
+        with:
+          logs: logs.jsonl
+      # Static check of every log call in the code, including the ones the tests never run:
+      # formatted event names, banned field names (error=, status=), secrets as fields, print().
+      - run: uv run logwarden lint-code src entrypoint.py
+        if: ${{ !cancelled() }}

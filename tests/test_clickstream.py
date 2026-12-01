@@ -74,6 +74,41 @@ async def test_fanout_one_endpoint_failing_does_not_block_the_other(respx_mock):
     assert isinstance(results[1], Exception)
 
 
+@pytest.mark.asyncio
+async def test_promotes_agent_name_model_and_session_id_to_top_level_fields(respx_mock):
+    """app_name/language/session_id should be promoted to top-level Amplitude fields for filtering."""
+    cfg = ClickstreamConfig(api_url="https://cb1.example.com/2/httpapi", api_key="key-1")
+    route = respx_mock.post("https://cb1.example.com/2/httpapi").mock(return_value=httpx.Response(200))
+
+    event = IngestionEvent(
+        id="evt-2",
+        timestamp="2026-05-19T10:00:00.000",
+        type="generation-create",
+        body={"model": "gpt-4o", "name": "research-assistant", "sessionId": "sess-123"},
+    )
+    await send_to_clickstream([event], _AUTH, cfg)
+
+    sent = json.loads(route.calls[0].request.content)["events"][0]
+    assert sent["app_name"] == "research-assistant"
+    assert sent["language"] == "gpt-4o"
+    assert sent["session_id"] == "sess-123"
+
+
+@pytest.mark.asyncio
+async def test_top_level_fields_fall_back_when_body_lacks_them(respx_mock):
+    """No agent name / model / session id in body -> app_name falls back to 'llogr', others fall back to empty."""
+    cfg = ClickstreamConfig(api_url="https://cb1.example.com/2/httpapi", api_key="key-1")
+    route = respx_mock.post("https://cb1.example.com/2/httpapi").mock(return_value=httpx.Response(200))
+
+    event = IngestionEvent(id="evt-3", timestamp="2026-05-19T10:00:00.000", type="trace-create", body={})
+    await send_to_clickstream([event], _AUTH, cfg)
+
+    sent = json.loads(route.calls[0].request.content)["events"][0]
+    assert sent["app_name"] == "llogr"
+    assert sent["language"] == ""
+    assert sent["session_id"] == ""
+
+
 def _fake_settings(*clickstream_cfgs: ClickstreamConfig) -> Settings:
     return Settings(
         s3=S3Config(bucket="b", region="r", endpoint=None, access_key_id="a", secret_access_key="s"),
