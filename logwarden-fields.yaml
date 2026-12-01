@@ -50,6 +50,10 @@ groups:
         type: int
         stability: development
         brief: Number of trace spans in a batch.
+      - id: group_count
+        type: int
+        stability: development
+        brief: Number of groups a trusted ingester's batch was split into.
       - id: update_count
         type: int
         stability: development

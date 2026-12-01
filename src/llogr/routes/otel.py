@@ -16,7 +16,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceResponse,
 )
 
-from llogr.auth import AuthContext, get_auth
+from llogr.auth import AuthContext, _sanitize_key, get_auth
+from llogr.config import get_settings
 from llogr.models import IngestionEvent
 from llogr.processing import ingest
 
@@ -338,6 +339,33 @@ def _span_to_event_genai(span, attrs: dict[str, str]) -> IngestionEvent:
     )
 
 
+# Span attributes naming the group a span belongs to, as set by a trusted
+# ingester (yallmp records group_id in observation metadata).
+_GROUP_ID_ATTRS = (
+    _LF + "metadata.group_id",
+    _LF_TRACE + "metadata.group_id",
+)
+
+
+def _span_group_id(attrs: dict[str, str]) -> str:
+    for key in _GROUP_ID_ATTRS:
+        value = _try_json(attrs.get(key))
+        if isinstance(value, str) and (clean := _sanitize_key(value)):
+            return clean
+    return ""
+
+
+def _is_trusted_ingester(request: Request, auth: AuthContext) -> bool:
+    """Basic-auth callers whose key is listed in features.trusted_ingesters.
+
+    Requests carrying X-Group-ID come through the gateway on behalf of one
+    user and are never treated as multi-group.
+    """
+    if request.headers.get("x-group-id"):
+        return False
+    return auth.public_key in get_settings().features.trusted_ingesters
+
+
 @router.post("/api/public/otel/v1/traces")
 async def otel_ingest(
     request: Request,
@@ -349,19 +377,24 @@ async def otel_ingest(
     req = ExportTraceServiceRequest()
     req.ParseFromString(raw)
 
-    events: list[IngestionEvent] = []
+    route_by_group = _is_trusted_ingester(request, auth)
+    # Store key -> events. A trusted ingester sends one batch for many groups,
+    # so each span goes under its own group_id (or the caller's key if absent).
+    batches: dict[str, list[IngestionEvent]] = {}
     for resource_spans in req.resource_spans:
         resource_attrs = _flatten_attrs(resource_spans.resource.attributes)
         service_name = resource_attrs.get("service.name")
         for scope_spans in resource_spans.scope_spans:
             for span in scope_spans.spans:
                 attrs = _span_attrs(span)
-                events.append(_span_to_event(span, attrs, service_name))
+                key = (route_by_group and _span_group_id(attrs)) or auth.public_key
+                batches.setdefault(key, []).append(_span_to_event(span, attrs, service_name))
 
-    if events:
-        await ingest(events, auth, session_id=x_session_id, agent_name=x_agent_name)
+    for key, events in batches.items():
+        group_auth = auth if key == auth.public_key else AuthContext(public_key=key, secret_key=key)
+        await ingest(events, group_auth, session_id=x_session_id, agent_name=x_agent_name)
 
-    logger.info("otel_ingest", span_count=len(events))
+    logger.info("otel_ingest", span_count=sum(map(len, batches.values())), group_count=len(batches))
 
     resp = ExportTraceServiceResponse()
     return Response(
