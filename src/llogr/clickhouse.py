@@ -105,9 +105,9 @@ async def ensure_table(settings: Settings) -> None:
                 params={**_ch_params(cfg), "query": sql},
             )
             resp.raise_for_status()
-        logger.info("clickhouse_table_ready", table=f"{cfg.database}.{cfg.table}")
+        logger.info("clickhouse_table_ready", **{"db.namespace": cfg.database, "db.collection.name": cfg.table})
     except Exception as e:
-        logger.error("clickhouse_ensure_table_failed", error=str(e))
+        logger.error("clickhouse_ensure_table_failed", exc_info=e)
         return
 
     # Apply any column additions that don't exist yet (idempotent).
@@ -121,7 +121,7 @@ async def ensure_table(settings: Settings) -> None:
                 resp = await client.post(_ch_url(cfg), params={**_ch_params(cfg), "query": alter})
                 resp.raise_for_status()
             except Exception as e:
-                logger.error("clickhouse_migration_failed", column=col_name, error=str(e))
+                logger.error("clickhouse_migration_failed", exc_info=e, column_name=col_name)
 
 
 # ---------------------------------------------------------------------------
@@ -356,10 +356,10 @@ async def insert_events(
         except Exception as e:
             if attempt < max_retries - 1:
                 delay = 0.5 * (2 ** attempt)
-                logger.warning("clickhouse_insert_retry", attempt=attempt + 1, delay=delay, error=str(e))
+                logger.warning("clickhouse_insert_retry", exc_info=e, retry_attempt=attempt + 1, retry_delay_s=delay)
                 await asyncio.sleep(delay)
             else:
-                logger.error("clickhouse_insert_failed", error=str(e))
+                logger.error("clickhouse_insert_failed", exc_info=e)
 
 
 async def search_logs_ch(
@@ -456,7 +456,7 @@ async def search_logs_ch(
             })
         return results
     except Exception as e:
-        logger.error("clickhouse_search_failed", error=str(e))
+        logger.error("clickhouse_search_failed", exc_info=e)
         return []
 
 
@@ -518,7 +518,7 @@ async def export_generations_ch(
                     if line.strip():
                         yield line + "\n"
     except Exception as e:
-        logger.error("clickhouse_export_failed", error=str(e))
+        logger.error("clickhouse_export_failed", exc_info=e)
 
 
 async def get_billing_summary_ch(
@@ -663,7 +663,7 @@ async def get_billing_summary_ch(
         return {"groups": groups, "users": users, "has_more": has_more, "current_user": current_user}
 
     except Exception as exc:
-        logger.error("clickhouse_billing_summary_failed", error=str(exc))
+        logger.error("clickhouse_billing_summary_failed", exc_info=exc)
         return {"groups": [], "users": [], "has_more": False, "current_user": None}
 
 
@@ -729,7 +729,7 @@ async def list_sessions_ch(
             data = resp.json()
         return {"sessions": data.get("data", [])}
     except Exception as e:
-        logger.error("clickhouse_list_sessions_failed", error=str(e))
+        logger.error("clickhouse_list_sessions_failed", exc_info=e)
         return {"sessions": []}
 
 
@@ -796,5 +796,149 @@ async def get_session_traces_ch(
             })
         return results
     except Exception as e:
-        logger.error("clickhouse_session_traces_failed", error=str(e))
+        logger.error("clickhouse_session_traces_failed", exc_info=e)
+        return []
+
+
+async def list_traces_ch(
+    project_id: str,
+    settings: Settings,
+    agent_name: str | None = None,
+    session_id: str | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    is_org_admin: bool = False,
+    is_super_admin: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[dict]:
+    """Return trace events filtered by agent name (`name` column) and/or session_id.
+
+    At least one of `agent_name` / `session_id` is expected by the caller — this
+    function does not enforce it, so an unfiltered call scans the full org/project
+    scope ordered by timestamp.
+    """
+    cfg = settings.clickhouse
+    if not cfg.url:
+        return []
+
+    if is_super_admin:
+        conditions: list[str] = []
+        params: dict[str, str] = {}
+    elif is_org_admin and "/" in project_id:
+        org = project_id.split("/", 1)[0]
+        conditions = ["project_id LIKE {project_id:String}"]
+        params = {"project_id": f"{org}/%"}
+    else:
+        conditions = ["project_id = {project_id:String}"]
+        params = {"project_id": project_id}
+
+    conditions.append("event_type IN ('generation-create', 'generation-update', 'span-create', 'span-update')")
+
+    if agent_name:
+        conditions.append("name = {agent_name:String}")
+        params["agent_name"] = agent_name
+    if session_id:
+        conditions.append("session_id = {session_id:String}")
+        params["session_id"] = session_id
+    if start:
+        conditions.append("timestamp >= {start:String}")
+        params["start"] = start.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+    if end:
+        conditions.append("timestamp <= {end:String}")
+        params["end"] = end.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+
+    where = " AND ".join(conditions)
+    sql = f"""
+        SELECT event_id, event_type, timestamp, project_id, model, name, trace_id, session_id, body
+        FROM {cfg.database}.{cfg.table}
+        WHERE {where}
+        ORDER BY timestamp DESC
+        LIMIT {min(limit, 500)} OFFSET {offset}
+        FORMAT JSON
+    """
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                _ch_url(cfg),
+                params={**_ch_params(cfg), "query": sql, **{f"param_{k}": v for k, v in params.items()}},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        results = []
+        for row in data.get("data", []):
+            try:
+                body = json.loads(row.get("body", "{}"))
+            except (json.JSONDecodeError, TypeError):
+                body = {}
+            results.append({
+                "event_id": row.get("event_id", ""),
+                "event_type": row.get("event_type", ""),
+                "timestamp": row.get("timestamp", ""),
+                "project_id": row.get("project_id", ""),
+                "model": row.get("model", ""),
+                "name": row.get("name", ""),
+                "session_id": row.get("session_id", ""),
+                "trace_id": row.get("trace_id", ""),
+                "body": body,
+            })
+        return results
+    except Exception as e:
+        logger.error("clickhouse_list_traces_failed", exc_info=e)
+        return []
+
+
+async def list_agent_names_ch(
+    project_id: str,
+    settings: Settings,
+    is_org_admin: bool = False,
+    is_super_admin: bool = False,
+    start: datetime | None = None,
+    end: datetime | None = None,
+) -> list[str]:
+    """Return distinct agent names (`name` column). Mirrors Jaeger's GET /api/services."""
+    cfg = settings.clickhouse
+    if not cfg.url:
+        return []
+
+    if is_super_admin:
+        conditions: list[str] = []
+        params: dict[str, str] = {}
+    elif is_org_admin and "/" in project_id:
+        org = project_id.split("/", 1)[0]
+        conditions = ["project_id LIKE {project_id:String}"]
+        params = {"project_id": f"{org}/%"}
+    else:
+        conditions = ["project_id = {project_id:String}"]
+        params = {"project_id": project_id}
+
+    conditions.append("name != ''")
+    if start:
+        conditions.append("timestamp >= {start:String}")
+        params["start"] = start.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+    if end:
+        conditions.append("timestamp <= {end:String}")
+        params["end"] = end.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+
+    where = " AND ".join(conditions)
+    sql = f"""
+        SELECT DISTINCT name
+        FROM {cfg.database}.{cfg.table}
+        WHERE {where}
+        ORDER BY name
+        FORMAT JSON
+    """
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                _ch_url(cfg),
+                params={**_ch_params(cfg), "query": sql, **{f"param_{k}": v for k, v in params.items()}},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        return [row["name"] for row in data.get("data", []) if row.get("name")]
+    except Exception as e:
+        logger.error("clickhouse_list_agent_names_failed", exc_info=e)
         return []

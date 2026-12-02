@@ -87,6 +87,12 @@ class ClickstreamConfig:
 
 
 @dataclass(frozen=True)
+class TempoConfig:
+    endpoint: str = ""       # OTLP/HTTP traces endpoint, e.g. http://tempo:4318/v1/traces
+    service_name: str = "llogr"
+
+
+@dataclass(frozen=True)
 class ClickHouseConfig:
     url: str = ""
     database: str = "default"
@@ -107,7 +113,7 @@ class ForwardTargetConfig:
 @dataclass(frozen=True)
 class FeaturesConfig:
     # Store backends — where to send events on ingestion
-    # Any combination of: "s3", "clickhouse", "clickstream"
+    # Any combination of: "s3", "clickhouse", "clickstream", "tempo"
     store_backends: tuple[str, ...] = ("s3",)
     # Search
     search_enabled: bool = False
@@ -122,6 +128,10 @@ class FeaturesConfig:
     # When true, SUPER_ADMIN role can read logs across all tenants.
     # Enable via env: LLOGR_SUPERADMIN_ACCESS=true  or  features.superadmin_access: true in config.yaml
     superadmin_access: bool = False
+    # Public keys of services (e.g. yallmp) that send one OTEL batch for many
+    # groups. Their spans are stored under the span's metadata.group_id instead
+    # of the caller's key. Env: LLOGR_TRUSTED_INGESTERS=key1,key2
+    trusted_ingesters: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,6 +155,7 @@ class Settings:
     server: ServerConfig = ServerConfig()
     features: FeaturesConfig = FeaturesConfig()
     clickhouse: ClickHouseConfig = ClickHouseConfig()
+    tempo: TempoConfig = TempoConfig()
 
 
 def _parse_clickstream_configs(raw: dict) -> tuple[ClickstreamConfig, ...]:
@@ -178,7 +189,16 @@ def load_config(path: str | Path) -> Settings:
         clickstream=_parse_clickstream_configs(raw),
         server=ServerConfig(**raw.get("server", {})),
         features=FeaturesConfig(**{
-            **{k: v for k, v in raw.get("features", {}).items() if k not in ("store_backends", "forward", "superadmin_access")},
+            **{k: v for k, v in raw.get("features", {}).items() if k not in ("store_backends", "forward", "superadmin_access", "trusted_ingesters")},
+            "trusted_ingesters": tuple(
+                k.strip()
+                for k in (
+                    os.environ["LLOGR_TRUSTED_INGESTERS"].split(",")
+                    if os.environ.get("LLOGR_TRUSTED_INGESTERS")
+                    else raw.get("features", {}).get("trusted_ingesters", ())
+                )
+                if k.strip()
+            ),
             "store_backends": tuple(raw.get("features", {}).get("store_backends", ("s3",))),
             "agent_whitelist": tuple(raw.get("features", {}).get("agent_whitelist", ())),
             "superadmin_access": (
@@ -197,6 +217,7 @@ def load_config(path: str | Path) -> Settings:
             ),
         }),
         clickhouse=ClickHouseConfig(**raw.get("clickhouse", {})),
+        tempo=TempoConfig(**raw.get("tempo", {})),
     )
 
 

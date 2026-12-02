@@ -12,7 +12,9 @@ os.environ["PROMETHEUS_MULTIPROC_DIR"] = _METRICS_DIR
 os.makedirs(_METRICS_DIR, exist_ok=True)
 
 import structlog
+from botocore.exceptions import ClientError
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from prometheus_client import CollectorRegistry, generate_latest, multiprocess, CONTENT_TYPE_LATEST
 from prometheus_fastapi_instrumentator import Instrumentator
 from prometheus_fastapi_instrumentator.metrics import latency, request_size, requests, response_size
@@ -20,6 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response as StarletteResponse
 
 from llogr.config import get_settings
+from llogr.metrics import S3_QUOTA_EXCEEDED
 from llogr.routes.billing import router as billing_router
 from llogr.routes.export import router as export_router
 from llogr.routes.ingestion import router as ingestion_router
@@ -30,10 +33,30 @@ from llogr.routes.scores import router as scores_router
 from llogr.routes.search import router as search_router
 from llogr.routes.sessions import router as sessions_router
 from llogr.routes.ui import router as ui_router
+from llogr.s3_errors import is_quota_exceeded, s3_error_code
 
 settings = get_settings()
+log = structlog.get_logger("llogr.main")
 
 app = FastAPI(title="llogr", version="0.1.0", root_path=settings.server.root_path)
+
+
+@app.exception_handler(ClientError)
+async def _s3_client_error_handler(request: Request, exc: ClientError) -> JSONResponse:
+    """S3 quota errors → 507 with a one-line warning; any other S3 error keeps the 500 + traceback."""
+    if is_quota_exceeded(exc):
+        operation = exc.operation_name or "unknown"
+        S3_QUOTA_EXCEEDED.labels(operation=operation).inc()
+        log.warning(
+            "s3_quota_exceeded",
+            error_code=s3_error_code(exc),
+            s3_operation=operation,
+            http_method=request.method,
+            http_path=request.url.path,
+        )
+        return JSONResponse(status_code=507, content={"detail": "storage quota exceeded"})
+    log.exception("s3_request_failed", s3_operation=exc.operation_name, http_path=request.url.path, exc_info=exc)
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 
 class RequestIDMiddleware(BaseHTTPMiddleware):
@@ -54,7 +77,7 @@ async def _startup():
     import sys
 
     pid = os.getpid()
-    logger = structlog.get_logger().bind(module="startup", pid=pid)
+    logger = structlog.get_logger().bind(**{"process.pid": pid})
 
     try:
         if "s3" in settings.features.store_backends:
@@ -77,7 +100,7 @@ async def _startup():
         rss_mb = usage.ru_maxrss / 1024
     else:
         rss_mb = usage.ru_maxrss / (1024 * 1024)
-    logger.info("worker_ready", rss_mb=round(rss_mb, 1), workers=settings.server.workers)
+    logger.info("worker_ready", rss_mb=round(rss_mb, 1), worker_count=settings.server.workers)
 app.include_router(billing_router)
 app.include_router(ingestion_router)
 app.include_router(scores_router)

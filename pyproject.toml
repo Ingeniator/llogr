@@ -16,7 +16,8 @@ dependencies = [
     "duckdb>=1.5.1",
     "duckdb-extensions",
     "duckdb-extension-httpfs",
-    "jinja2>=3.1.6"
+    "jinja2>=3.1.6",
+    "logwarden[structlog]>=0.10.2",
 ]
 
 [build-system]
@@ -43,3 +44,7 @@ allow-insecure-host = ["nexus.sberdevices.ru"]
 name = "nexus"
 url = "https://nexus.sberdevices.ru/repository/Pypi/simple"
 default = true
+
+[tool.logwarden]
+profile = "standard"
+fields = "logwarden-fields.yaml"
