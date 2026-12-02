@@ -76,6 +76,9 @@ _COLUMN_MIGRATIONS: list[tuple[str, str]] = [
     ("result_count",     "UInt32                 DEFAULT 0"),
     ("parent_span_id",   "String                 DEFAULT ''"),
     ("prompt_hash",      "String                 DEFAULT ''"),
+    # Inserted since 2026-04 but was only in CREATE TABLE, so tables created
+    # earlier never got it and every insert failed with an unknown-field error.
+    ("input_hash",       "String                 DEFAULT ''"),
 ]
 
 

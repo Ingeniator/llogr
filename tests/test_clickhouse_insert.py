@@ -66,3 +66,19 @@ async def test_error_logs_clickhouse_body_without_password(requests):
     assert failed and failed[0]["clickhouse.error"].startswith("Code: 27.")
     assert failed[0]["http.response.status_code"] == 500
     assert "s3cret" not in repr(logs)
+
+
+def test_every_inserted_column_has_a_migration():
+    """A column only in CREATE TABLE never reaches tables created before it was added."""
+    import re
+
+    inserted = set(re.findall(r'^\s+"(\w+)":', _insert_source(), re.M))
+    base = {"event_id", "event_type", "timestamp", "project_id", "model", "name", "trace_id", "session_id", "body"}
+    migrated = {name for name, _ in ch._COLUMN_MIGRATIONS}
+    assert inserted - base - migrated == set()
+
+
+def _insert_source() -> str:
+    import inspect
+
+    return inspect.getsource(ch.insert_events)
