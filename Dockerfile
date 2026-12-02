@@ -1,4 +1,4 @@
-FROM registry.sberdevices.ru/registry/tools/python:3.11.4 AS builder
+FROM docker.sberdevices.ru/skopeo/docker.io/python:3.14.10-slim-trixie AS builder
 
 WORKDIR /app
 COPY pyproject.toml README.md ./
@@ -9,7 +9,7 @@ COPY src/ src/
 RUN python3 -m uv sync --no-dev --no-editable
 
 
-FROM registry.sberdevices.ru/registry/tools/python:3.11.4
+FROM docker.sberdevices.ru/skopeo/docker.io/python:3.14.10-slim-trixie
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
