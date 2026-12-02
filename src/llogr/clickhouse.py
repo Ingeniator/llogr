@@ -76,6 +76,9 @@ _COLUMN_MIGRATIONS: list[tuple[str, str]] = [
     ("result_count",     "UInt32                 DEFAULT 0"),
     ("parent_span_id",   "String                 DEFAULT ''"),
     ("prompt_hash",      "String                 DEFAULT ''"),
+    # Inserted since 2026-04 but was only in CREATE TABLE, so tables created
+    # earlier never got it and every insert failed with an unknown-field error.
+    ("input_hash",       "String                 DEFAULT ''"),
 ]
 
 
@@ -84,12 +87,22 @@ def _ch_url(cfg: ClickHouseConfig) -> str:
 
 
 def _ch_params(cfg: ClickHouseConfig) -> dict:
-    params = {"database": cfg.database}
+    # Credentials go in headers (see _ch_headers), never in the URL: the URL ends up
+    # in exception messages and tracebacks, which are logged.
+    return {"database": cfg.database}
+
+
+def _ch_headers(cfg: ClickHouseConfig) -> dict[str, str]:
+    headers: dict[str, str] = {}
     if cfg.user:
-        params["user"] = cfg.user
+        headers["X-ClickHouse-User"] = cfg.user
     if cfg.password:
-        params["password"] = cfg.password
-    return params
+        headers["X-ClickHouse-Key"] = cfg.password
+    return headers
+
+
+def _ch_client(cfg: ClickHouseConfig, **kwargs) -> httpx.AsyncClient:
+    return httpx.AsyncClient(headers=_ch_headers(cfg), **kwargs)
 
 
 async def ensure_table(settings: Settings) -> None:
@@ -99,7 +112,7 @@ async def ensure_table(settings: Settings) -> None:
         return
     sql = CREATE_TABLE_SQL.format(database=cfg.database, table=cfg.table)
     try:
-        async with httpx.AsyncClient() as client:
+        async with _ch_client(cfg) as client:
             resp = await client.post(
                 _ch_url(cfg),
                 params={**_ch_params(cfg), "query": sql},
@@ -111,7 +124,7 @@ async def ensure_table(settings: Settings) -> None:
         return
 
     # Apply any column additions that don't exist yet (idempotent).
-    async with httpx.AsyncClient() as client:
+    async with _ch_client(cfg) as client:
         for col_name, col_def in _COLUMN_MIGRATIONS:
             alter = (
                 f"ALTER TABLE {cfg.database}.{cfg.table} "
@@ -291,6 +304,13 @@ def _extract_prompt_hash(body: dict) -> str:
     return ""
 
 
+class _ClickHouseError(Exception):
+    def __init__(self, status: int, body: str) -> None:
+        super().__init__(f"ClickHouse HTTP {status}: {body}")
+        self.status = status
+        self.body = body
+
+
 async def insert_events(
     events: list[IngestionEvent],
     auth: AuthContext,
@@ -344,22 +364,27 @@ async def insert_events(
     max_retries = 3
     for attempt in range(max_retries):
         try:
-            async with httpx.AsyncClient() as client:
+            async with _ch_client(cfg) as client:
                 resp = await client.post(
                     _ch_url(cfg),
                     params={**_ch_params(cfg), "query": sql},
                     content=data,
                     headers={"Content-Type": "application/json"},
                 )
-                resp.raise_for_status()
+                if resp.status_code >= 400:
+                    # ClickHouse puts the real reason (code, message) in the body.
+                    raise _ClickHouseError(resp.status_code, resp.text[:2000])
             return
         except Exception as e:
+            fields = {"exc_info": e}
+            if isinstance(e, _ClickHouseError):
+                fields = {"http.response.status_code": e.status, "clickhouse.error": e.body}
             if attempt < max_retries - 1:
                 delay = 0.5 * (2 ** attempt)
-                logger.warning("clickhouse_insert_retry", exc_info=e, retry_attempt=attempt + 1, retry_delay_s=delay)
+                logger.warning("clickhouse_insert_retry", retry_attempt=attempt + 1, retry_delay_s=delay, **fields)
                 await asyncio.sleep(delay)
             else:
-                logger.error("clickhouse_insert_failed", exc_info=e)
+                logger.error("clickhouse_insert_failed", event_count=len(rows), **fields)
 
 
 async def search_logs_ch(
@@ -427,7 +452,7 @@ async def search_logs_ch(
     """
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _ch_client(cfg, timeout=30) as client:
             resp = await client.post(
                 _ch_url(cfg),
                 params={
@@ -511,7 +536,7 @@ async def export_generations_ch(
     ch_params.update({f"param_{k}": v for k, v in params.items()})
 
     try:
-        async with httpx.AsyncClient(timeout=None) as client:
+        async with _ch_client(cfg, timeout=None) as client:
             async with client.stream("POST", _ch_url(cfg), params=ch_params) as resp:
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():
@@ -603,7 +628,7 @@ async def get_billing_summary_ch(
         """
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _ch_client(cfg, timeout=30) as client:
             resp = await client.post(_ch_url(cfg), params={**ch_query_params, "query": groups_sql})
             resp.raise_for_status()
             groups = resp.json().get("data", [])
@@ -645,7 +670,7 @@ async def get_billing_summary_ch(
                     GROUP BY project_id
                     FORMAT JSON
                 """
-                async with httpx.AsyncClient(timeout=30) as client:
+                async with _ch_client(cfg, timeout=30) as client:
                     resp = await client.post(
                         _ch_url(cfg),
                         params={
@@ -720,7 +745,7 @@ async def list_sessions_ch(
     """
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _ch_client(cfg, timeout=30) as client:
             resp = await client.post(
                 _ch_url(cfg),
                 params={**_ch_params(cfg), "query": sql, **{f"param_{k}": v for k, v in params.items()}},
@@ -772,7 +797,7 @@ async def get_session_traces_ch(
     """
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _ch_client(cfg, timeout=30) as client:
             resp = await client.post(
                 _ch_url(cfg),
                 params={**_ch_params(cfg), "query": sql, **{f"param_{k}": v for k, v in params.items()}},
@@ -859,7 +884,7 @@ async def list_traces_ch(
     """
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _ch_client(cfg, timeout=30) as client:
             resp = await client.post(
                 _ch_url(cfg),
                 params={**_ch_params(cfg), "query": sql, **{f"param_{k}": v for k, v in params.items()}},
@@ -931,7 +956,7 @@ async def list_agent_names_ch(
     """
 
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with _ch_client(cfg, timeout=30) as client:
             resp = await client.post(
                 _ch_url(cfg),
                 params={**_ch_params(cfg), "query": sql, **{f"param_{k}": v for k, v in params.items()}},
