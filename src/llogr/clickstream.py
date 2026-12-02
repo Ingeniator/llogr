@@ -10,7 +10,8 @@ import httpx
 import structlog
 
 from llogr.auth import AuthContext
-from llogr.config import Settings
+from llogr.clickhouse import _extract_prompt_hash, _extract_provider
+from llogr.config import ClickstreamConfig
 from llogr.metrics import CLICKSTREAM_FORWARD_ERRORS, CLICKSTREAM_FORWARD_SECONDS
 from llogr.models import IngestionEvent
 
@@ -35,12 +36,20 @@ def transform_to_amplitude(events: list[IngestionEvent], auth: AuthContext, inpu
             "event_type": event.type,
             "time": _iso_to_epoch_ms(event.timestamp),
             "insert_id": event.id or str(uuid.uuid4()),
-            "event_properties": {**event.body, "input_hash": input_hash},
+            "event_properties": {
+                **event.body,
+                # computed values not present anywhere in body
+                "input_hash":  input_hash,
+                "prompt_hash": _extract_prompt_hash(event.body),
+            },
             "user_properties": {
                 "project_id": auth.public_key,
             },
             "platform": "llogr",
             "app_version": "0.1.0",
+            "app_name": event.body.get("name") or "llogr",
+            "language": event.body.get("model") or _extract_provider(event.body) or "",
+            "session_id": event.body.get("sessionId", "") or "",
         })
     return amplitude_events
 
@@ -48,11 +57,10 @@ def transform_to_amplitude(events: list[IngestionEvent], auth: AuthContext, inpu
 async def send_to_clickstream(
     events: list[IngestionEvent],
     auth: AuthContext,
-    settings: Settings,
+    cfg: ClickstreamConfig,
     input_hash: str = "",
 ) -> None:
-    """Send events to a Clickstream/Amplitude-compatible endpoint using POST /2/httpapi."""
-    cfg = settings.clickstream
+    """Send events to a single Clickstream/Amplitude-compatible endpoint using POST /2/httpapi."""
     amplitude_events = transform_to_amplitude(events, auth, input_hash=input_hash)
 
     payload = {
@@ -78,10 +86,16 @@ async def send_to_clickstream(
             except Exception:
                 if attempt < max_retries - 1:
                     delay = 0.5 * (2 ** attempt)
-                    logger.warning("clickstream_forward_retry", attempt=attempt + 1, delay=delay)
+                    logger.warning(
+                        "clickstream_forward_retry",
+                        exc_info=True,
+                        clickstream_target=cfg.name or cfg.api_url,
+                        retry_attempt=attempt + 1,
+                        retry_delay_s=delay,
+                    )
                     await asyncio.sleep(delay)
                 else:
                     CLICKSTREAM_FORWARD_ERRORS.inc()
                     raise
 
-    logger.info("forwarded_to_clickstream", events=len(amplitude_events))
+    logger.info("forwarded_to_clickstream", clickstream_target=cfg.name or cfg.api_url, event_count=len(amplitude_events))

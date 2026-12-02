@@ -12,7 +12,7 @@ from llogr.config import get_settings
 from llogr.logging_config import setup_logging
 
 settings = get_settings()
-logger = setup_logging(debug=settings.server.debug, silence_probes=settings.server.silence_probes).bind(module=__name__)
+logger = setup_logging(debug=settings.server.debug, silence_probes=settings.server.silence_probes)
 
 from llogr.main import app  # noqa: E402, F401
 
@@ -29,16 +29,19 @@ def _log_worker_info():
         rss_mb = usage.ru_maxrss / (1024 * 1024)
     logger.info(
         "worker_started",
-        pid=pid,
-        ppid=ppid,
         rss_mb=round(rss_mb, 1),
+        **{"process.pid": pid, "process.parent_pid": ppid},
     )
 
 
 def _on_signal(sig, frame):
     """Log when a worker receives a termination signal."""
     sig_name = signal.Signals(sig).name
-    logger.warning("worker_signal_received", pid=os.getpid(), signal=sig_name)
+    logger.warning(
+        "worker_signal_received",
+        signal_name=sig_name,
+        **{"process.pid": os.getpid(), "error.type": sig_name},
+    )
     sys.exit(128 + sig)
 
 
@@ -53,11 +56,9 @@ if __name__ == "__main__":
     import uvicorn
 
     logger.info(
-        "Starting server",
-        host=settings.server.host,
-        port=settings.server.port,
-        workers=settings.server.workers,
-        pid=os.getpid(),
+        "server_starting",
+        worker_count=settings.server.workers,
+        **{"server.address": settings.server.host, "server.port": settings.server.port, "process.pid": os.getpid()},
     )
     uvicorn.run(
         "entrypoint:app",
@@ -65,6 +66,8 @@ if __name__ == "__main__":
         host=settings.server.host,
         port=settings.server.port,
         timeout_keep_alive=settings.server.timeout_keep_alive,
+        timeout_worker_healthcheck=settings.server.timeout_worker_healthcheck,
         reload=settings.server.debug,
         log_level="debug" if settings.server.debug else "info",
+        log_config=None,
     )

@@ -101,7 +101,7 @@ def search_logs(
 
         return [dict(zip(columns, row)) for row in rows]
     except Exception as e:
-        logger.error("duckdb_search_failed", error=str(e))
+        logger.error("duckdb_search_failed", exc_info=e)
         return []
     finally:
         conn.close()

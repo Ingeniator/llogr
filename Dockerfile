@@ -1,15 +1,15 @@
-FROM registry.sberdevices.ru/registry/tools/python:3.11.4 AS builder
+FROM docker.sberdevices.ru/skopeo/docker.io/python:3.14.10-slim-trixie AS builder
 
 WORKDIR /app
 COPY pyproject.toml README.md ./
-RUN pip3 install uv --index-url https://nexus.sberdevices.ru/repository/Pypi/simple/ && \
+RUN pip3 install uv --index-url https://nexus.sberdevices.ru/repository/Pypi/simple/ --trusted-host nexus.sberdevices.ru && \
     python3 -m uv sync --no-dev --no-install-project
 
 COPY src/ src/
 RUN python3 -m uv sync --no-dev --no-editable
 
 
-FROM registry.sberdevices.ru/registry/tools/python:3.11.4
+FROM docker.sberdevices.ru/skopeo/docker.io/python:3.14.10-slim-trixie
 
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv

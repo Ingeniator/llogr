@@ -47,28 +47,34 @@ def get_auth(
         public_key = _sanitize_key(x_group_id)
         if not public_key:
             raise HTTPException(status_code=401, detail="Invalid group ID")
-        logger.info("authenticated", public_key=public_key, is_org_admin=is_org_admin, is_super_admin=is_super_admin, source="header")
+        logger.info(
+            "authenticated",
+            public_key=public_key,
+            is_org_admin=is_org_admin,
+            is_super_admin=is_super_admin,
+            auth_source="header",
+        )
         return AuthContext(public_key=public_key, secret_key="", is_org_admin=is_org_admin, is_super_admin=is_super_admin)
 
     # Fallback: Basic auth (e.g. Langfuse SDK calling directly)
     if not authorization:
-        logger.debug("auth_rejected", reason="no_authorization_header")
+        logger.debug("auth_rejected", auth_reject_reason="no_authorization_header")
         raise HTTPException(status_code=401, detail="Missing authentication")
     if not authorization.startswith("Basic "):
-        logger.debug("auth_rejected", reason="not_basic_auth", scheme=authorization.split(" ", 1)[0])
+        logger.debug("auth_rejected", auth_reject_reason="not_basic_auth", auth_scheme=authorization.split(" ", 1)[0])
         raise HTTPException(status_code=401, detail="Missing authentication")
 
     try:
         decoded = base64.b64decode(authorization.removeprefix("Basic ")).decode()
         public_key, secret_key = decoded.split(":", 1)
     except Exception as e:
-        logger.debug("auth_rejected", reason="malformed_credentials", error=str(e))
+        logger.debug("auth_rejected", auth_reject_reason="malformed_credentials", exc_info=e)
         raise HTTPException(status_code=401, detail="Malformed credentials")
 
     public_key = _sanitize_key(public_key)
     if not public_key:
-        logger.debug("auth_rejected", reason="empty_public_key")
+        logger.debug("auth_rejected", auth_reject_reason="empty_public_key")
         raise HTTPException(status_code=401, detail="Empty credentials")
 
-    logger.info("authenticated", public_key=public_key, source="basic")
+    logger.info("authenticated", public_key=public_key, auth_source="basic")
     return AuthContext(public_key=public_key, secret_key=secret_key)

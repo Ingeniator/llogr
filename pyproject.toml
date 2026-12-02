@@ -5,23 +5,27 @@ description = "Langfuse-compatible LLM log collector"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.135.1",
+    "fastapi==0.135.1",
     "uvicorn[standard]>=0.41.0",
     "aioboto3>=13.0.0",
     "httpx>=0.28.1",
-    "prometheus-fastapi-instrumentator>=7.0.0",
+    "prometheus-fastapi-instrumentator==7.0.0",
     "structlog>=25.5.0",
     "opentelemetry-proto>=1.40.0",
     "protobuf>=5.0.0",
     "duckdb>=1.5.1",
     "duckdb-extensions",
     "duckdb-extension-httpfs",
-    "jinja2"
+    "jinja2>=3.1.6",
+    "logwarden[structlog]>=0.10.2",
 ]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
 
 [dependency-groups]
 dev = [
@@ -40,3 +44,7 @@ allow-insecure-host = ["nexus.sberdevices.ru"]
 name = "nexus"
 url = "https://nexus.sberdevices.ru/repository/Pypi/simple"
 default = true
+
+[tool.logwarden]
+profile = "standard"
+fields = "logwarden-fields.yaml"

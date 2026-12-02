@@ -18,6 +18,12 @@ S3_SAVE_ERRORS = Counter(
     "S3 save failures",
 )
 
+S3_QUOTA_EXCEEDED = Counter(
+    "llogr_s3_quota_exceeded_total",
+    "S3 writes rejected because the bucket or account storage quota is exceeded",
+    ["operation"],
+)
+
 CLICKSTREAM_FORWARD_SECONDS = Histogram(
     "llogr_clickstream_forward_seconds",
     "Clickstream forward latency in seconds",
@@ -26,4 +32,14 @@ CLICKSTREAM_FORWARD_SECONDS = Histogram(
 CLICKSTREAM_FORWARD_ERRORS = Counter(
     "llogr_clickstream_forward_errors_total",
     "Clickstream forward failures",
+)
+
+TEMPO_FORWARD_SECONDS = Histogram(
+    "llogr_tempo_forward_seconds",
+    "Tempo forward latency in seconds",
+)
+
+TEMPO_FORWARD_ERRORS = Counter(
+    "llogr_tempo_forward_errors_total",
+    "Tempo forward failures",
 )

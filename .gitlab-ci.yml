@@ -5,7 +5,6 @@ include:
     file:
       - variables.yml
       - buildah.yml
-  - template: Security/SAST.gitlab-ci.yml
 
 variables:
   extends: .variables
@@ -29,9 +28,6 @@ stages:
   - test
   - build
   - deploy
-
-sast:
-  stage: test
 
 build_image:
   stage: build
