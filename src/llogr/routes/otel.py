@@ -3,14 +3,18 @@ GenAI-semantic-convention spans (e.g. Google ADK)."""
 
 from __future__ import annotations
 
+import gzip
 import json
 import uuid
+import zlib
 from datetime import datetime, timezone
 
 import structlog
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import Response
 
+from google.protobuf import json_format
+from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
@@ -366,6 +370,48 @@ def _is_trusted_ingester(request: Request, auth: AuthContext) -> bool:
     return auth.public_key in get_settings().features.trusted_ingesters
 
 
+_GZIP_MAGIC = b"\x1f\x8b"
+
+
+class _BadOtlpRequest(Exception):
+    def __init__(self, status: int, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def _decode_otlp_request(raw: bytes, content_type: str, content_encoding: str) -> tuple[ExportTraceServiceRequest, bool]:
+    """Parse an OTLP/HTTP trace export body. Returns (request, is_json).
+
+    OTLP/HTTP allows protobuf or JSON bodies, optionally gzip-compressed
+    (the OTel Collector's otlphttp exporter compresses by default).
+    """
+    encoding = content_encoding.strip().lower()
+    try:
+        if encoding == "gzip":
+            raw = gzip.decompress(raw)
+        elif encoding == "deflate":
+            raw = zlib.decompress(raw)
+        elif encoding not in ("", "identity"):
+            raise _BadOtlpRequest(415, f"unsupported content-encoding: {encoding}")
+        elif raw[:2] == _GZIP_MAGIC:
+            # gzip body sent without a Content-Encoding header
+            raw = gzip.decompress(raw)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise _BadOtlpRequest(400, f"cannot decompress body ({encoding or 'gzip magic'}): {exc}") from exc
+
+    req = ExportTraceServiceRequest()
+    is_json = content_type.split(";", 1)[0].strip().lower() == "application/json"
+    try:
+        if is_json:
+            json_format.Parse(raw, req, ignore_unknown_fields=True)
+        else:
+            req.ParseFromString(raw)
+    except (DecodeError, json_format.ParseError, UnicodeDecodeError) as exc:
+        raise _BadOtlpRequest(400, f"cannot parse OTLP {'json' if is_json else 'protobuf'} body: {exc}") from exc
+    return req, is_json
+
+
 @router.post("/api/public/otel/v1/traces")
 async def otel_ingest(
     request: Request,
@@ -374,8 +420,22 @@ async def otel_ingest(
     x_agent_name: str = Header(default=""),
 ) -> Response:
     raw = await request.body()
-    req = ExportTraceServiceRequest()
-    req.ParseFromString(raw)
+    content_type = request.headers.get("content-type", "")
+    content_encoding = request.headers.get("content-encoding", "")
+    try:
+        req, is_json = _decode_otlp_request(raw, content_type, content_encoding)
+    except _BadOtlpRequest as exc:
+        # 400/415 are non-retryable in OTLP/HTTP, so a bad payload isn't resent forever.
+        logger.warning(
+            "otel_ingest_bad_request",
+            reason=exc.reason,
+            content_type=content_type,
+            content_encoding=content_encoding,
+            body_bytes=len(raw),
+            body_head=raw[:4].hex(),
+            user_agent=request.headers.get("user-agent", ""),
+        )
+        return Response(content=exc.reason, status_code=exc.status, media_type="text/plain")
 
     route_by_group = _is_trusted_ingester(request, auth)
     # Store key -> events. A trusted ingester sends one batch for many groups,
@@ -397,6 +457,8 @@ async def otel_ingest(
     logger.info("otel_ingest", span_count=sum(map(len, batches.values())), group_count=len(batches))
 
     resp = ExportTraceServiceResponse()
+    if is_json:
+        return Response(content=json_format.MessageToJson(resp), media_type="application/json")
     return Response(
         content=resp.SerializeToString(),
         media_type="application/x-protobuf",
