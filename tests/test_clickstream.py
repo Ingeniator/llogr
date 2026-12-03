@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from llogr.auth import AuthContext
-from llogr.clickstream import send_to_clickstream
+from llogr.clickstream import ClickstreamRejected, send_to_clickstream
 from llogr.config import ClickstreamConfig, FeaturesConfig, S3Config, Settings
 from llogr.models import IngestionEvent
 
@@ -91,7 +91,58 @@ async def test_promotes_agent_name_model_and_session_id_to_top_level_fields(resp
     sent = json.loads(route.calls[0].request.content)["events"][0]
     assert sent["app_name"] == "research-assistant"
     assert sent["language"] == "gpt-4o"
-    assert sent["session_id"] == "sess-123"
+    # Amplitude's session_id is a long: a string id stays in event_properties only
+    assert "session_id" not in sent
+    assert sent["event_properties"]["sessionId"] == "sess-123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id, expected", [(1764590400000, 1764590400000), ("1764590400000", 1764590400000)])
+async def test_numeric_session_id_is_sent_as_integer(respx_mock, session_id, expected):
+    cfg = ClickstreamConfig(api_url="https://cb1.example.com/2/httpapi", api_key="key-1")
+    route = respx_mock.post("https://cb1.example.com/2/httpapi").mock(return_value=httpx.Response(200))
+
+    event = IngestionEvent(id="evt-4", timestamp="2026-05-19T10:00:00.000", type="trace-create", body={"sessionId": session_id})
+    await send_to_clickstream([event], _AUTH, cfg)
+
+    assert json.loads(route.calls[0].request.content)["events"][0]["session_id"] == expected
+
+
+@pytest.mark.asyncio
+async def test_rejected_batch_is_not_retried_and_reason_is_kept(respx_mock):
+    """A 4xx won't pass on a retry; the exception carries the reason without echoed values."""
+    cfg = ClickstreamConfig(api_url="https://cb1.example.com/2/httpapi", api_key="key-1")
+    route = respx_mock.post("https://cb1.example.com/2/httpapi").mock(
+        return_value=httpx.Response(
+            422,
+            json={"detail": [{"loc": ["body", "events", 0, "session_id"], "msg": "Input should be a valid integer", "input": "secret prompt"}]},
+        )
+    )
+
+    with pytest.raises(ClickstreamRejected) as exc_info:
+        await send_to_clickstream([_EVENT], _AUTH, cfg)
+
+    assert route.call_count == 1
+    assert exc_info.value.status_code == 422
+    assert "session_id" in str(exc_info.value)
+    assert "Input should be a valid integer" in str(exc_info.value)
+    assert "secret prompt" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_server_errors_are_retried(respx_mock, monkeypatch):
+    async def no_sleep(_delay):
+        return None
+
+    monkeypatch.setattr("llogr.clickstream.asyncio.sleep", no_sleep)
+    cfg = ClickstreamConfig(api_url="https://cb1.example.com/2/httpapi", api_key="key-1")
+    route = respx_mock.post("https://cb1.example.com/2/httpapi").mock(
+        side_effect=[httpx.Response(503), httpx.Response(200)]
+    )
+
+    await send_to_clickstream([_EVENT], _AUTH, cfg)
+
+    assert route.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -106,7 +157,7 @@ async def test_top_level_fields_fall_back_when_body_lacks_them(respx_mock):
     sent = json.loads(route.calls[0].request.content)["events"][0]
     assert sent["app_name"] == "llogr"
     assert sent["language"] == ""
-    assert sent["session_id"] == ""
+    assert "session_id" not in sent
 
 
 def _fake_settings(*clickstream_cfgs: ClickstreamConfig) -> Settings:

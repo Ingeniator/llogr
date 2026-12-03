@@ -141,7 +141,14 @@ async def ingest(
             )
             for cfg, result in zip(targets, results):
                 if isinstance(result, Exception):
-                    logger.error("store_clickstream_failed", exc_info=result, clickstream_target=cfg.name or cfg.api_url)
+                    status = getattr(result, "status_code", None)
+                    logger.error(
+                        "store_clickstream_failed",
+                        exc_info=result,
+                        clickstream_target=cfg.name or cfg.api_url,
+                        event_count=len(batch),
+                        **({"http.response.status_code": status} if status else {}),
+                    )
             if any(isinstance(r, Exception) for r in results):
                 failed.append("clickstream")
             if any(not isinstance(r, Exception) for r in results):
