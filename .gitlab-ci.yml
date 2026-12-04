@@ -1,17 +1,15 @@
+# Build, image tag and deploy rules come from tagme/cd-pipeline service.yml (shared by
+# every service): push to main builds main-<pipeline iid>-<sha> and deploys it to pd;
+# prod only from a manual run with DEPLOY_TO=cloud_prod/... on main or release*.
 include:
   - project: tagme/cd-pipeline
-    file: variables-deployto.yml
-  - project: registry/gitlab-ci
-    file:
-      - variables.yml
-      - buildah.yml
+    file: service.yml
 
 variables:
   extends: .variables
   # Buildah - сборка образа
   DOCKERFILE_PATH: "."
   DOCKERFILE: "Dockerfile"
-  CI_COMMIT_TAG: $CI_COMMIT_BRANCH #image tag
   # Vault - использование переменных из Vault
   HYDRA_ENABLED: true # опционально - работа с Hashicorp Vault
   VAULT_ADDR: https://vault.dev.sberdevices.ru
@@ -24,43 +22,14 @@ variables:
   # SOURCE_BRANCH: main # по умолчанию main, может быть любой веткой релиза, это source_branch откуда сделается релиз CD и куда прилетит МР (МР функционал работает только с source_branch равным main либо master)
   # NEED_VOTES: 2 # опционально для МР кол-во лайков для аппрува и дальнейшего продвижения пайплайна (незабудьте переключить опцию  Automatically resolve merge request diff threads when they become outdated  )
 
-stages:
-  - test
-  - build
-  - deploy
-
 build_image:
-  stage: build
-  extends: 
-    - .buildah
-    - .tokens
-  rules:
-    - if: >
-        $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
-        || ($CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "main")
+  extends: .svc-build
+
+tag_release:
+  extends: .svc-tag
 
 deploy_to_dev_k8s:
-  stage: deploy
-  variables:
-    DEPLOY_TO: "cloud_pd/pd-tagme-x"
-    COMPONENT: "$CI_PROJECT_NAME"
-    VERSION: "main"
-  trigger:
-    project: tagme/cd-pipeline
-    strategy: depend
-  rules:
-    - if: >
-        $CI_PIPELINE_SOURCE == "push" 
-        && $CI_COMMIT_BRANCH == "main"
+  extends: .svc-deploy-pd
 
 deploy_k8s:
-  stage: deploy
-  variables:
-    DEPLOY_TO: $DEPLOY_TO
-    COMPONENT: $CI_PROJECT_NAME
-    VERSION: $CI_COMMIT_BRANCH
-  trigger:
-    project: tagme/cd-pipeline
-    strategy: depend
-  rules:
-    - if: $DEPLOY_TO != "skip" && $CI_PIPELINE_SOURCE == "web"
+  extends: .svc-deploy-prod
